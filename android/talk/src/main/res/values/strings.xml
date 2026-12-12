@@ -1,0 +1,192 @@
+<?xml version="1.0" encoding="utf-8"?>
+<!-- Every word Hearth Talk shows: labels and controls only (AGENTS.md).
+     Sign-in's words are the shared module's. -->
+<resources>
+    <string name="app_name">Hearth Talk</string>
+
+    <!-- Places -->
+    <string name="chats">Chats</string>
+    <string name="calls">Calls</string>
+    <string name="settings">Settings</string>
+
+    <!-- The list -->
+    <string name="search_chats">Search chats</string>
+    <string name="new_chat">New chat</string>
+    <string name="typing">typing…</string>
+    <string name="typing_one">%1$s is typing…</string>
+    <string name="yesterday">Yesterday</string>
+    <string name="today">Today</string>
+    <string name="photo">Photo</string>
+    <string name="video">Video</string>
+    <string name="sticker">Sticker</string>
+    <string name="gif">GIF</string>
+    <string name="voice_message">Voice message</string>
+    <string name="call">Call</string>
+    <string name="video_call">Video call</string>
+    <string name="deleted">Deleted</string>
+    <string name="unreadable">Cannot be read</string>
+    <string name="you">You</string>
+    <string name="pin">Pin</string>
+    <string name="unpin">Unpin</string>
+    <string name="mute">Mute</string>
+    <string name="unmute">Unmute</string>
+    <string name="mark_read">Read</string>
+    <string name="muted">Muted</string>
+    <string name="no_chats">No chats</string>
+    <string name="no_results">No results</string>
+    <string name="search_people">Search people</string>
+
+    <!-- The chat -->
+    <string name="online">online</string>
+    <plurals name="members">
+        <item quantity="one">%1$d member</item>
+        <item quantity="other">%1$d members</item>
+    </plurals>
+    <string name="open_link">Open link</string>
+    <string name="copy_link">Copy link</string>
+    <string name="share_link">Share link</string>
+    <string name="link_not_opened">No app opens this link</string>
+    <string name="message">Message</string>
+    <string name="attach">Attach</string>
+    <string name="camera">Camera</string>
+    <string name="record">Hold to record</string>
+    <string name="send">Send</string>
+    <string name="reply">Reply</string>
+    <string name="copy">Copy</string>
+    <string name="copy_code">Copy code</string>
+    <string name="card_file">File</string>
+    <string name="card_folder">Folder</string>
+    <string name="card_note">Note</string>
+    <string name="card_document">Document</string>
+    <string name="card_hearth">Hearth</string>
+    <string name="task_done">Done</string>
+    <string name="task_open">Not done</string>
+    <string name="forward">Forward</string>
+    <string name="delete">Delete</string>
+    <string name="delete_for_me">Delete for me</string>
+    <string name="delete_for_everyone">Delete for everyone</string>
+    <string name="retry">Retry</string>
+    <string name="react">React</string>
+    <string name="copied">Copied</string>
+    <string name="close">Close</string>
+    <string name="play">Play</string>
+    <string name="pause">Pause</string>
+    <string name="cancel_reply">Cancel reply</string>
+    <string name="recording">Recording</string>
+    <string name="slide_cancel">Release to send</string>
+    <string name="unlock">Unlock</string>
+    <string name="unlock_failed">Could not unlock</string>
+    <string name="talk_unavailable">Talk is not available</string>
+    <string name="reply_in_thread">Reply in thread</string>
+    <string name="edit">Edit</string>
+    <string name="editing">Edit message</string>
+    <string name="cancel_edit">Cancel edit</string>
+    <string name="select">Select</string>
+    <string name="selected">%1$d selected</string>
+    <string name="selected_one">Selected</string>
+    <string name="cancel">Cancel</string>
+    <string name="pinned">Pinned</string>
+    <string name="pinned_of">Pinned %1$d of %2$d</string>
+    <string name="thread">Thread</string>
+    <plurals name="replies">
+        <item quantity="one">%1$d reply</item>
+        <item quantity="other">%1$d replies</item>
+    </plurals>
+    <string name="leave">Leave</string>
+    <string name="chat_details">Chat details</string>
+    <string name="name">Name</string>
+    <string name="description">Description</string>
+    <string name="save">Save</string>
+    <string name="change_picture">Change picture</string>
+    <string name="remove_picture">Remove picture</string>
+    <string name="members_title">Members</string>
+    <string name="add_people">Add people</string>
+    <string name="remove">Remove</string>
+    <string name="owner">Owner</string>
+    <string name="photos_videos">Photos and videos</string>
+    <string name="voice_messages">Voice messages</string>
+    <string name="none">None</string>
+    <string name="find_in_chat">Find in chat</string>
+    <string name="draft_reply">Draft reply</string>
+    <string name="leave_group">Leave %1$s?</string>
+
+    <!-- Meetings -->
+    <string name="meeting">Meeting</string>
+    <string name="your_name">Your name</string>
+    <string name="continue_">Continue</string>
+    <string name="join_video">Join with video</string>
+    <string name="join_audio">Join with audio only</string>
+    <string name="lobby_waiting">Waiting to be let in</string>
+    <string name="lobby_refused">You were not let into this meeting</string>
+    <string name="meeting_ended">This meeting has ended</string>
+    <string name="meeting_not_found">This meeting is not there</string>
+    <string name="waiting_to_join">Waiting to join</string>
+    <string name="admit">Admit</string>
+    <string name="admit_all">Admit all</string>
+    <string name="deny">Deny</string>
+    <string name="let_in_directly">Let people in directly</string>
+    <string name="end_meeting">End meeting</string>
+    <string name="end_for_everyone">End for everyone</string>
+    <string name="chat">Chat</string>
+    <string name="in_call">%1$d in the call</string>
+
+    <!-- Attach -->
+    <string name="photo_library">Photo library</string>
+    <string name="files">Files</string>
+
+    <!-- Calls -->
+    <string name="voice_call">Call</string>
+    <string name="join">Join</string>
+    <string name="answer">Answer</string>
+    <string name="decline">Decline</string>
+    <string name="end_call">End call</string>
+    <string name="microphone">Microphone</string>
+    <string name="speaker">Speaker</string>
+    <string name="camera_on">Camera</string>
+    <string name="flip_camera">Flip camera</string>
+    <string name="connecting">Connecting…</string>
+    <string name="reconnecting">Reconnecting…</string>
+    <string name="call_ended">Call ended</string>
+    <string name="breakout_room">Room %1$d</string>
+    <string name="whiteboard">Whiteboard</string>
+    <string name="show_whiteboard">Show the whiteboard</string>
+    <string name="hide_whiteboard">Hide the whiteboard</string>
+    <string name="dismiss">Dismiss</string>
+    <string name="incoming_call">Incoming call</string>
+    <string name="incoming_video_call">Incoming video call</string>
+    <string name="calls_channel">Calls</string>
+    <string name="messages_channel">Messages</string>
+    <string name="ongoing_call">Ongoing call</string>
+
+    <!-- Settings -->
+    <string name="account">Account</string>
+    <string name="notifications">Notifications</string>
+    <string name="open_hearth">Hearth</string>
+    <string name="sign_out">Sign out</string>
+    <string name="sign_out_confirm">Sign out of Hearth and Hearth Talk?</string>
+    <string name="version">Version</string>
+    <!-- Standard rooms: the kind of a room, its mark, the new group, bots and guests. -->
+    <string name="kind_encrypted">Encrypted</string>
+    <string name="kind_standard">Standard</string>
+    <string name="new_group">New group</string>
+    <string name="group_name">Group name</string>
+    <string name="create">Create</string>
+    <string name="bot">Bot</string>
+    <string name="guest">Guest</string>
+    <!-- Send later -->
+    <string name="send_later">Send later</string>
+    <string name="later_today">Later today, %1$s</string>
+    <string name="later_tomorrow">Tomorrow, %1$s</string>
+    <string name="later_weekday">%1$s, %2$s</string>
+    <string name="custom_time">Custom time</string>
+    <string name="scheduled_messages">Scheduled messages</string>
+    <string name="scheduled_messages_n">Scheduled messages (%1$d)</string>
+    <string name="no_scheduled">No scheduled messages</string>
+    <string name="send_now">Send now</string>
+    <string name="change_time">Change time</string>
+    <string name="next">Next</string>
+    <string name="schedule">Schedule</string>
+    <string name="later_choose_coming">Choose a time to come</string>
+    <string name="scheduled_for">Scheduled for %1$s</string>
+    <string name="not_scheduled">Not scheduled: %1$s</string>
+</resources>

@@ -1,0 +1,29 @@
+# Build output and scratch (never /tmp: on the build server it is memory).
+/target/
+/core/target/
+/.work/
+/.work-*.log
+**/build/
+**/.gradle/
+/android/local.properties
+/apple/Hearth.xcodeproj/
+/apple/build/
+/apple/HearthKit/.build/
+/apple/HearthKit/Sources/HearthCoreFFI/
+*.xcframework/
+core.[0-9]*
+*.core
+*.jks
+*.keystore
+.DS_Store
+# Written by ci/apple/build-core.sh and ci/lanes/swift.sh from the core.
+/apple/HearthKit/Sources/HearthCore/
+/apple/HearthKit/Frameworks/
+release-live.apk
+fastlane/README.md
+fastlane/report.xml
+core/crates/notes/tests/fixtures/core-yjs/
+# Hearth's PDF engine, unpacked by ci/pdf-engine.sh at core/crates/pdf/ENGINE_REV.
+/.engine/
+# Python run on this machine (the live walk's seed.py).
+__pycache__/

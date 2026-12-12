@@ -1,0 +1,495 @@
+//! Sending (docs/plans/talk-core.md, section 4): optimistic, in order,
+//! and safe offline.
+//!
+//! A send is written to the outbox (its payload sealed under the device
+//! key) and shown at once: the app is told before anything touches the
+//! network. The outbox is then flushed in the order written, one flush at
+//! a time: each message is sealed in the room's current key generation
+//! (made first when the room has none, or someone left) or, in a Standard
+//! room, written unsealed with generation 0 (plain.rs; no keys, nothing
+//! to rotate), posted, and moved to the room's messages with Hearth's seq
+//! in one transaction. A
+//! network failure leaves it waiting for the next flush (the stream's
+//! hello, the next open); a refusal marks it failed; `talk_stale_keys`
+//! (the generation moved on meanwhile) takes the list again and tries
+//! once more.
+
+use crate::payload::{Body, Payload, Reply};
+use crate::view::Message;
+use crate::{Error, Result, Talk, b64, hex, unb64};
+use hearth_core_api::{Error as ApiError, types};
+use hearth_core_store::{TalkMessageRow, TalkOutboxRow, now_ms};
+use hearth_crypt::talk::kind;
+use std::sync::Arc;
+
+/// How long the typing signal lasts on Hearth's side before it is sent
+/// again (as the web's).
+const TYPING_EVERY_MS: i64 = 3000;
+
+/// A message sealed for a room (seal_for): its bytes, the next key
+/// generation when it was made for it (Hearth keeps it with the message),
+/// and what after_generation needs.
+pub(crate) struct Sealed {
+    pub body: Vec<u8>,
+    pub generation: Option<types::TalkNewGeneration>,
+    pub g: i64,
+    next: bool,
+    joinable: bool,
+}
+
+/// What posting one send came to.
+enum Posted {
+    /// Numbered by Hearth.
+    Done,
+    /// Hearth is not reachable: stop, try at the next flush.
+    Later,
+    /// Refused; marked failed.
+    Refused,
+}
+
+impl Talk {
+    /// Sends words, maybe quoting a message (by its key).
+    pub fn send_text(self: &Arc<Self>, room: i64, text: &str, reply_to: Option<&str>) -> Result<Message> {
+        let payload = Payload {
+            v: Some(1),
+            text: Some(text.to_string()),
+            reply: self.quote(room, reply_to)?,
+            ..Default::default()
+        };
+        self.enqueue(room, kind::MESSAGE, 0, &payload, None)
+    }
+
+    /// The quote a reply carries: the message's seq, its sender's name and
+    /// the start of its words (140 characters, as the web).
+    pub(crate) fn quote(&self, room: i64, key: Option<&str>) -> Result<Option<Reply>> {
+        let Some(key) = key else { return Ok(None) };
+        let m = self.message(room, key)?.ok_or(Error::Missing("the quoted message"))?;
+        Ok(Some(Reply { seq: m.seq, from: m.sender_name, text: m.body.line().chars().take(140).collect() }))
+    }
+
+    /// Writes a send to the outbox, tells the app, and starts the flush.
+    /// `file`: a sealed staging file to upload first (its id then goes
+    /// into the payload's media).
+    pub(crate) fn enqueue(
+        self: &Arc<Self>,
+        room: i64,
+        kind: u8,
+        reference: i64,
+        payload: &Payload,
+        file: Option<String>,
+    ) -> Result<Message> {
+        // A Standard room needs no Talk keys: its messages go unsealed.
+        let standard = self.store.talk_room(room)?.is_some_and(|r| r.standard);
+        if !standard && self.key_state() != crate::KeyState::Ready {
+            return Err(Error::Locked);
+        }
+        let client = hex(&rand::random::<[u8; 16]>());
+        let row = TalkOutboxRow {
+            client: client.clone(),
+            room,
+            kind: kind as i64,
+            reference,
+            at: now_ms(),
+            draft: self.seal_local(&serde_json::to_vec(payload).unwrap_or_default()),
+            file,
+            media: Body::section(payload).to_string(),
+            failed: None,
+        };
+        self.store.put_talk_outbox(&row)?;
+        self.observer.room_changed(room);
+        self.observer.rooms_changed();
+        self.spawn_flush();
+        self.message(room, &client)?.ok_or(Error::Missing("the message"))
+    }
+
+    /// Starts a flush on the core's runtime.
+    pub(crate) fn spawn_flush(self: &Arc<Self>) {
+        let me = self.clone();
+        self.rt.spawn(async move { me.flush().await });
+    }
+
+    /// Posts what waits in the outbox, in the order written; stops at the
+    /// first send Hearth could not be reached for.
+    pub async fn flush(&self) {
+        let _one = self.flushing.lock().await;
+        let Ok(waiting) = self.store.talk_outbox(None) else { return };
+        for row in waiting.into_iter().filter(|o| o.failed.is_none()) {
+            match self.post(&row, true).await {
+                Posted::Done | Posted::Refused => {}
+                Posted::Later => break,
+            }
+        }
+    }
+
+    /// Posts one send.
+    async fn post(&self, row: &TalkOutboxRow, again: bool) -> Posted {
+        match self.try_post(row).await {
+            Ok(()) => Posted::Done,
+            Err(Error::Api(ApiError::Api { code, .. })) if code == "talk_stale_keys" && again => {
+                // The room's keys moved on: the list again (rotate set),
+                // then once more in the next generation.
+                if self.sync_rooms().await.is_err() {
+                    return Posted::Later;
+                }
+                Box::pin(self.post(row, false)).await
+            }
+            Err(Error::Api(ApiError::Api { status, message, .. })) if (400..500).contains(&status) => {
+                let _ = self.store.set_talk_outbox_failed(&row.client, Some(&message));
+                self.observer.room_changed(row.room);
+                Posted::Refused
+            }
+            Err(Error::Api(e @ (ApiError::SignedOut | ApiError::Wiped))) => {
+                self.observer.session_ended(e == ApiError::Wiped);
+                Posted::Later
+            }
+            Err(Error::Crypto | Error::Missing(_)) => {
+                let _ = self.store.set_talk_outbox_failed(&row.client, Some("Not sent"));
+                self.observer.room_changed(row.room);
+                Posted::Refused
+            }
+            Err(_) => Posted::Later,
+        }
+    }
+
+    async fn try_post(&self, row: &TalkOutboxRow) -> Result<()> {
+        let mut payload: Payload = serde_json::from_slice(&self.open_local(&row.draft)?).map_err(|_| Error::Crypto)?;
+        if let Some(file) = &row.file {
+            // The file goes first; its id is written into the draft, so a
+            // stop after the upload never uploads it twice.
+            let id = self.upload(row.room, std::path::Path::new(file)).await?;
+            crate::media::set_id(&mut payload, id);
+            let mut done = row.clone();
+            done.draft = self.seal_local(&serde_json::to_vec(&payload).unwrap_or_default());
+            done.file = None;
+            self.store.put_talk_outbox(&done)?;
+            let _ = std::fs::remove_file(file);
+        }
+        let client: [u8; 16] = crate::media::unhex16(&row.client)?;
+        let (seq, at, body, g) =
+            self.seal_and_send(row.room, row.kind as u8, row.reference, client, &payload, &row.media).await?;
+        self.store.put_talk_messages(&[TalkMessageRow {
+            room: row.room,
+            seq,
+            sender: self.me,
+            kind: row.kind,
+            reference: row.reference,
+            generation: g,
+            at,
+            client: row.client.clone(),
+            body,
+            hidden: false,
+        }])?;
+        if row.kind == kind::MESSAGE as i64 && row.reference == 0 {
+            self.store.talk_room_arrived(row.room, seq, at, false)?;
+        }
+        self.observer.room_changed(row.room);
+        self.observer.rooms_changed();
+        Ok(())
+    }
+
+    /// Seals a payload in the room's current generation (making the next
+    /// one first when due), or in a Standard room writes it unsealed, and
+    /// posts it: Hearth's seq and time, the bytes sent and the generation
+    /// used (0 in a Standard room).
+    pub(crate) async fn seal_and_send(
+        &self,
+        room: i64,
+        kind: u8,
+        reference: i64,
+        client: [u8; 16],
+        payload: &Payload,
+        media: &str,
+    ) -> Result<(i64, i64, Vec<u8>, i64)> {
+        let mut s = self.seal_for(room, kind, reference, client, payload).await?;
+        let sent = self
+            .api
+            .talk_send(
+                room,
+                &types::TalkSendInputBody {
+                    body: b64(&s.body),
+                    generation: s.generation.take(),
+                    media: (!media.is_empty()).then(|| media.to_string()),
+                },
+            )
+            .await?;
+        self.after_generation(room, &s).await?;
+        Ok((sent.seq, crate::ms(&sent.at), s.body, s.g))
+    }
+
+    /// Seals a payload for a room now: in its current generation, or the
+    /// next one (made here, handed to Hearth with the message) when the
+    /// room has none or someone left; in a Standard room unsealed. Shared
+    /// by a send and a message to send later (scheduled.rs).
+    pub(crate) async fn seal_for(
+        &self,
+        room: i64,
+        kind: u8,
+        reference: i64,
+        client: [u8; 16],
+        payload: &Payload,
+    ) -> Result<Sealed> {
+        let r = self.store.talk_room(room)?.ok_or(Error::Missing("the chat"))?;
+        let json = serde_json::to_vec(payload).map_err(|_| Error::Crypto)?;
+        if r.standard {
+            let body = crate::plain::build(kind, room, self.me, reference, client, &json)?;
+            return Ok(Sealed { body, generation: None, g: 0, next: false, joinable: false });
+        }
+        let next = r.generation < 1 || r.rotate;
+        let g = if next { r.generation + 1 } else { r.generation };
+        let generation = if next { Some(self.make_generation(room, g).await?) } else { None };
+        let body =
+            self.with_ring(|ring| Ok(ring.seal(kind, room as u64, g as u32, reference as u64, client, &json)?))?;
+        Ok(Sealed { body, generation, g, next, joinable: r.joinable })
+    }
+
+    /// Once Hearth took a message sealed in a generation this device just
+    /// made: the room is in it now, and an open conversation keeps a
+    /// sealed copy of it for people who join by themselves (as the web's
+    /// putCopies).
+    pub(crate) async fn after_generation(&self, room: i64, s: &Sealed) -> Result<()> {
+        if !s.next {
+            return Ok(());
+        }
+        self.store.set_talk_gen(room, s.g)?;
+        if s.joinable
+            && let Ok(key) = self.with_ring(|ring| Ok(ring.export_room_key(room as u64, s.g as u32)?))
+        {
+            let _ = self
+                .api
+                .talk_copies(
+                    room,
+                    &types::TalkCopiesInputBody { keys: vec![types::TalkGenKey { r#gen: s.g, key: b64(&*key) }] },
+                )
+                .await;
+        }
+        Ok(())
+    }
+
+    /// A room's next key generation, wrapped for every member with keys
+    /// (as the web's makeGeneration), and kept.
+    async fn make_generation(&self, room: i64, g: i64) -> Result<types::TalkNewGeneration> {
+        let details = self.api.talk_room(room).await?;
+        let ids: Vec<String> = details.members.iter().filter(|m| !m.pending).map(|m| m.user.to_string()).collect();
+        let keys = self.api.talk_people_keys(Some(&ids.join(","))).await?;
+        let made = self.with_ring(|r| Ok(r.new_generation(room as u64, g as u32)?))?;
+        self.keep_room_key(room, g, &made.key)?;
+        let wraps = keys
+            .keys
+            .iter()
+            .map(|k| {
+                let w = self.with_ring(|r| Ok(r.wrap_for(&unb64(&k.public)?, room as u64, g as u32)?))?;
+                Ok(types::TalkUserWrap { user: k.user, wrap: b64(&w) })
+            })
+            .collect::<Result<Vec<_>>>()?;
+        Ok(types::TalkNewGeneration {
+            commitment: b64(&made.commitment),
+            r#gen: g,
+            signature: b64(&made.signature),
+            wraps,
+        })
+    }
+
+    /// Changes one's own message's words (kind 2).
+    pub fn edit(self: &Arc<Self>, room: i64, key: &str, text: &str) -> Result<()> {
+        let seq = self.numbered(room, key)?;
+        let p = Payload { v: Some(1), text: Some(text.to_string()), ..Default::default() };
+        self.enqueue(room, kind::EDIT, seq, &p, None).map(|_| ())
+    }
+
+    /// Gives the person's emoji on a message, or takes it back when given
+    /// (kind 4).
+    pub fn react(self: &Arc<Self>, room: i64, key: &str, emoji: &str) -> Result<()> {
+        let seq = self.numbered(room, key)?;
+        let mine = self.message(room, key)?.is_some_and(|m| m.reactions.iter().any(|r| r.emoji == emoji && r.mine));
+        let p = Payload { v: Some(1), emoji: Some(emoji.to_string()), on: Some(!mine), ..Default::default() };
+        self.enqueue(room, kind::REACTION, seq, &p, None).map(|_| ())
+    }
+
+    /// Deletes a message: for everyone (one's own, kind 3), or for me
+    /// (hidden on this device only). A send not numbered yet is dropped.
+    pub fn delete(self: &Arc<Self>, room: i64, key: &str, for_everyone: bool) -> Result<()> {
+        if self.store.talk_outbox_one(key)?.is_some() {
+            return self.discard(room, key);
+        }
+        let seq = self.numbered(room, key)?;
+        if for_everyone {
+            let p = Payload { v: Some(1), ..Default::default() };
+            self.enqueue(room, kind::DELETE, seq, &p, None).map(|_| ())
+        } else {
+            self.store.hide_talk_message(room, seq)?;
+            self.observer.room_changed(room);
+            Ok(())
+        }
+    }
+
+    /// Tries a failed send again.
+    pub fn retry(self: &Arc<Self>, room: i64, key: &str) -> Result<()> {
+        self.store.set_talk_outbox_failed(key, None)?;
+        self.observer.room_changed(room);
+        self.spawn_flush();
+        Ok(())
+    }
+
+    /// Drops a send that has not gone (failed or waiting).
+    pub fn discard(&self, room: i64, key: &str) -> Result<()> {
+        if let Some(o) = self.store.talk_outbox_one(key)?
+            && let Some(f) = o.file
+        {
+            let _ = std::fs::remove_file(f);
+        }
+        self.store.delete_talk_outbox(key)?;
+        self.observer.room_changed(room);
+        self.observer.rooms_changed();
+        Ok(())
+    }
+
+    /// The seq of a numbered message by its key.
+    fn numbered(&self, room: i64, key: &str) -> Result<i64> {
+        Ok(self.store.talk_message_by_client(room, key)?.ok_or(Error::Missing("the message"))?.seq)
+    }
+
+    /// Moves the read point to the newest message held (talk-read); the
+    /// room shows none unread at once.
+    pub async fn mark_read(&self, room: i64) -> Result<()> {
+        let Some(r) = self.store.talk_room(room)? else { return Ok(()) };
+        let last = self.store.talk_max_seq(room)?.max(r.last_seq);
+        if last == 0 || (r.read_seq >= last && r.unread == 0) {
+            return Ok(());
+        }
+        self.store.set_talk_read(room, last, 0)?;
+        self.observer.rooms_changed();
+        let got = self.api.talk_read(room, &types::TalkReadInputBody { seq: last }).await?;
+        self.store.set_talk_read(room, got.seq, 0)?;
+        Ok(())
+    }
+
+    /// Tells the room the person is typing, at most every 3 seconds.
+    pub async fn typing(&self, room: i64) -> Result<()> {
+        {
+            let mut live = self.lock_live();
+            let now = now_ms();
+            if now - live.typing_sent < TYPING_EVERY_MS {
+                return Ok(());
+            }
+            live.typing_sent = now;
+        }
+        self.api.talk_typing(room).await?;
+        Ok(())
+    }
+
+    /// Pins a room or not (Hearth's favourite; shown at once).
+    pub async fn set_pinned(&self, room: i64, on: bool) -> Result<()> {
+        self.store.set_talk_favourite(room, on)?;
+        self.observer.rooms_changed();
+        if let Err(e) = self.api.talk_favourite(room, &types::TalkFavouriteInputBody { on }).await {
+            self.store.set_talk_favourite(room, !on)?;
+            self.observer.rooms_changed();
+            return Err(e.into());
+        }
+        Ok(())
+    }
+
+    /// Leaves a group (Hearth refuses a direct chat or Note to self): the
+    /// room goes from the list once Hearth's list comes back without it.
+    pub async fn leave(&self, room: i64) -> Result<()> {
+        self.api.talk_remove_member(room, self.me).await?;
+        self.sync_rooms().await
+    }
+
+    /// Mutes a room for the person or not: shown at once, kept by Hearth
+    /// so it follows them to every device (and a refusal puts it back).
+    pub async fn set_muted(&self, room: i64, on: bool) -> Result<()> {
+        self.store.set_talk_muted(room, on)?;
+        self.observer.rooms_changed();
+        if let Err(e) = self.api.talk_mute(room, &types::TalkFavouriteInputBody { on }).await {
+            self.store.set_talk_muted(room, !on)?;
+            self.observer.rooms_changed();
+            return Err(e.into());
+        }
+        Ok(())
+    }
+
+    /// Tells Hearth the person is away (the app in the background) or back.
+    pub async fn set_away(&self, away: bool) -> Result<()> {
+        self.api.talk_presence(&types::TalkPresenceInputBody { away }).await?;
+        Ok(())
+    }
+
+    /// Sends a message on to other rooms: its words or its file again,
+    /// sealed afresh for each room (an attachment belongs to its room, so
+    /// a file is opened here and sealed into each).
+    pub async fn forward(self: &Arc<Self>, room: i64, key: &str, to: &[i64]) -> Result<()> {
+        let m = self.message(room, key)?.ok_or(Error::Missing("the message"))?;
+        let file = match m.body.media() {
+            Some(_) => Some(self.attachment(room, key).await?),
+            None => None,
+        };
+        for &dest in to {
+            match (&m.body, &file) {
+                (Body::Voice { media, duration_ms, waveform }, Some(path)) => {
+                    self.send_voice(dest, path, &media.mime, *duration_ms, waveform)?;
+                }
+                (body, Some(path)) => {
+                    let media = body.media().expect("a body with a file");
+                    let caption = match body {
+                        Body::Photo { caption, .. } | Body::Video { caption, .. } | Body::File { caption, .. } => {
+                            caption.as_str()
+                        }
+                        _ => "",
+                    };
+                    self.send_file(dest, path, &media.mime, &media.name, media.width, media.height, caption, None)?;
+                }
+                (body, None) => {
+                    self.send_text(dest, &body.line(), None)?;
+                }
+            }
+        }
+        Ok(())
+    }
+
+    /// Opens a direct chat with someone (Hearth finds the one that exists,
+    /// whose kind stays as it was made). `standard`: made as a Standard
+    /// room rather than an Encrypted one; the app's choice, Encrypted
+    /// unless the person picks Standard.
+    pub async fn open_direct(&self, user: i64, standard: bool) -> Result<i64> {
+        self.create(types::TalkCreateInputBody {
+            description: None,
+            kind: "direct".into(),
+            members: vec![user],
+            name: None,
+            open: None,
+            standard: Some(standard),
+        })
+        .await
+    }
+
+    /// Makes a group with these people, Standard or Encrypted (fixed once
+    /// made; the app offers Standard first for a group).
+    pub async fn create_group(&self, name: &str, users: Vec<i64>, standard: bool) -> Result<i64> {
+        self.create(types::TalkCreateInputBody {
+            description: None,
+            kind: "group".into(),
+            members: users,
+            name: Some(name.to_string()),
+            open: None,
+            standard: Some(standard),
+        })
+        .await
+    }
+
+    async fn create(&self, body: types::TalkCreateInputBody) -> Result<i64> {
+        let id = self.api.talk_create_room(&body).await?.id;
+        self.sync_rooms().await?;
+        Ok(id)
+    }
+
+    /// People to start a chat with (Hearth's people search).
+    pub async fn people(&self, query: &str) -> Result<Vec<crate::Person>> {
+        let r = self.api.share_recipients(Some(query)).await?;
+        Ok(r.people
+            .into_iter()
+            .filter(|p| p.id != self.me)
+            .map(|p| crate::Person { user_id: p.id, name: p.name, username: p.sub.unwrap_or_default() })
+            .collect())
+    }
+}

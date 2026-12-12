@@ -1,0 +1,286 @@
+# The Apple app for XcodeGen: `xcodegen generate` in apple/ writes
+# Hearth.xcodeproj (generated, never committed). One multiplatform target,
+# a real Mac app (not Mac Catalyst), for iPhone, iPad and Mac, over
+# HearthKit (the logic, a local Swift package) and the core's XCFramework.
+name: Hearth
+options:
+  bundleIdPrefix: com.danvics
+  deploymentTarget:
+    iOS: "26.0"
+    macOS: "26.0"
+  createIntermediateGroups: true
+configFiles:
+  Debug: Config/Hearth.xcconfig
+  Release: Config/Hearth.xcconfig
+settings:
+  base:
+    SWIFT_VERSION: "6.0"
+    SWIFT_STRICT_CONCURRENCY: complete
+    DEVELOPMENT_TEAM: BCNM824X74
+    CODE_SIGN_STYLE: Automatic
+    MARKETING_VERSION: "0.1.0"
+    CURRENT_PROJECT_VERSION: "1"
+    ENABLE_USER_SCRIPT_SANDBOXING: YES
+  configs:
+    # The UI tests' launch settings (HEARTH_TEST_*) are compiled into
+    # Debug builds and CI's test builds (Config/CI.xcconfig) only.
+    Debug:
+      SWIFT_ACTIVE_COMPILATION_CONDITIONS: DEBUG HEARTH_TEST_SEAMS
+packages:
+  HearthKit:
+    path: HearthKit
+  # The Library's EPUB reader: Hearth's own Readium Swift toolkit
+  # (projects/hearth-readium-swift, branch hearth: upstream 3.11.1 plus
+  # Hearth's patches), at the commit apple/READIUM_REV pins, unpacked
+  # into .engine/readium-swift by ci/readium.sh (on GitHub, the public
+  # copy's readium-swift/<commit> tag). UIKit only: iPhone and iPad.
+  Readium:
+    path: ../.engine/readium-swift
+  # Hearth Talk's calls: LiveKit's Swift SDK, an exact release.
+  LiveKit:
+    url: https://github.com/livekit/client-sdk-swift
+    exactVersion: 2.20.1
+targets:
+  Hearth:
+    type: application
+    supportedDestinations: [iOS, macOS]
+    # Shared/: the core's settings, the Keychain and the background
+    # session, compiled into the app and each extension. SharedUI/: the
+    # sign-in and what both apps draw with (Hearth Talk compiles it too).
+    sources: [Hearth, Shared, SharedUI]
+    dependencies:
+      - package: HearthKit
+        products: [HearthKit, HearthCore, HearthDesign]
+      # iPhone and iPad only: the Files app's provider (the Mac ships
+      # without Finder integration in N1, plan D2), and the share sheet
+      # (into Files or a note; Maintainer, 2026-12-10).
+      - target: HearthFiles
+        destinationFilters: [iOS]
+      # iPhone and iPad only, as the target itself is: without the filter
+      # the Mac build embeds it and asks for its provisioning profile.
+      - target: HearthCapture
+        destinationFilters: [iOS]
+      # The EPUB reader (Views/Library): iPhone and iPad only (Readium's
+      # toolkit is UIKit's); the Mac opens books in Hearth's web reader.
+      - package: Readium
+        products: [ReadiumShared, ReadiumStreamer, ReadiumNavigator]
+        destinationFilters: [iOS]
+    settings:
+      base:
+        PRODUCT_BUNDLE_IDENTIFIER: com.danvics.hearth
+        PRODUCT_NAME: Hearth
+        INFOPLIST_FILE: Hearth/Info.plist
+        GENERATE_INFOPLIST_FILE: YES
+        INFOPLIST_KEY_CFBundleDisplayName: Hearth
+        # The Expo app's icon, so the native app replaces it unchanged.
+        ASSETCATALOG_COMPILER_APPICON_NAME: AppIcon
+        INFOPLIST_KEY_LSApplicationCategoryType: public.app-category.productivity
+        # Export compliance, answered here instead of at every upload. The
+        # core makes its own TLS connections (rustls with ring: AES-GCM,
+        # ChaCha20-Poly1305, ECDHE, SHA-2): standard, published algorithms
+        # besides the system's, no proprietary ones. Apple asks documents
+        # for that only in France (the French declaration), and the app is
+        # not offered there, so it is exempt from the documentation: NO.
+        # Offering it in France needs ANSSI's declaration first, then YES
+        # with ITSEncryptionExportComplianceCode (release/README.md).
+        INFOPLIST_KEY_ITSAppUsesNonExemptEncryption: NO
+        INFOPLIST_KEY_UILaunchScreen_Generation: YES
+        INFOPLIST_KEY_UISupportedInterfaceOrientations_iPhone: UIInterfaceOrientationPortrait UIInterfaceOrientationLandscapeLeft UIInterfaceOrientationLandscapeRight
+        INFOPLIST_KEY_UISupportedInterfaceOrientations_iPad: UIInterfaceOrientationPortrait UIInterfaceOrientationPortraitUpsideDown UIInterfaceOrientationLandscapeLeft UIInterfaceOrientationLandscapeRight
+        TARGETED_DEVICE_FAMILY: "1,2"
+        SUPPORTS_MACCATALYST: NO
+        ENABLE_HARDENED_RUNTIME: YES
+        CODE_SIGN_ENTITLEMENTS[sdk=iphone*]: Hearth/Hearth-iOS.entitlements
+        CODE_SIGN_ENTITLEMENTS[sdk=macosx*]: Hearth/Hearth-macOS.entitlements
+        # Office documents opened from other apps arrive as copies on
+        # iPhone and iPad (OfficeDocuments hands them over): NO there.
+        # macOS refuses NO, and with the key left out the Mac build still
+        # failed on NO (quick 7bc5b2bc): YES there, where the document
+        # types only let Finder hand a file to Hearth, which copies it in.
+        INFOPLIST_KEY_LSSupportsOpeningDocumentsInPlace[sdk=iphoneos*]: NO
+        INFOPLIST_KEY_LSSupportsOpeningDocumentsInPlace[sdk=iphonesimulator*]: NO
+        INFOPLIST_KEY_LSSupportsOpeningDocumentsInPlace[sdk=macosx*]: YES
+      # APNs' environment: the push entitlement and the token's registration.
+      configs:
+        Debug:
+          HEARTH_APNS_ENVIRONMENT: development
+        Release:
+          HEARTH_APNS_ENVIRONMENT: production
+  HearthFiles:
+    type: app-extension
+    supportedDestinations: [iOS]
+    sources: [FileProvider, Shared]
+    dependencies:
+      - package: HearthKit
+        products: [HearthKit, HearthCore, HearthDesign]
+      - sdk: FileProvider.framework
+    settings:
+      base:
+        PRODUCT_BUNDLE_IDENTIFIER: com.danvics.hearth.files
+        PRODUCT_NAME: HearthFiles
+        INFOPLIST_FILE: FileProvider/Info.plist
+        GENERATE_INFOPLIST_FILE: YES
+        INFOPLIST_KEY_CFBundleDisplayName: Hearth
+        CODE_SIGN_ENTITLEMENTS: FileProvider/FileProvider.entitlements
+        TARGETED_DEVICE_FAMILY: "1,2"
+        SKIP_INSTALL: YES
+  # The share sheet: shared photos and files uploaded into a folder of
+  # Files (through a background session of the App Group's container),
+  # or Quick capture's sheet over the shared words, links and pictures,
+  # the page made in the App Group's store.
+  HearthCapture:
+    type: app-extension
+    supportedDestinations: [iOS]
+    sources:
+      - CaptureExtension
+      - Shared
+      - Hearth/Views/Notes/CaptureView.swift
+      - Hearth/Views/CameraPicker.swift
+      - Hearth/Assets.xcassets
+    dependencies:
+      - package: HearthKit
+        products: [HearthKit, HearthCore, HearthDesign]
+    settings:
+      base:
+        PRODUCT_BUNDLE_IDENTIFIER: com.danvics.hearth.share
+        PRODUCT_NAME: HearthCapture
+        INFOPLIST_FILE: CaptureExtension/Info.plist
+        GENERATE_INFOPLIST_FILE: YES
+        INFOPLIST_KEY_CFBundleDisplayName: Hearth
+        CODE_SIGN_ENTITLEMENTS: CaptureExtension/CaptureExtension.entitlements
+        TARGETED_DEVICE_FAMILY: "1,2"
+        SKIP_INSTALL: YES
+  # Hearth Talk (docs/plans/native-everything.md, section 1): chats and
+  # calls in an app of its own over the same core, signed in with Hearth's
+  # session (the same Keychain group and App Group). iPhone and iPad; the
+  # Mac later.
+  Talk:
+    type: application
+    supportedDestinations: [iOS]
+    sources:
+      - Talk
+      - SharedUI
+      - Shared/AppDataWipe.swift
+      - Shared/GroupStore.swift
+      - Shared/HandoffBox.swift
+      - Shared/KeychainStore.swift
+      - Shared/LaunchSettings.swift
+      - Shared/Device.swift
+    dependencies:
+      - package: HearthKit
+        products: [HearthKit, HearthCore, HearthDesign, TalkKit]
+      - package: LiveKit
+        product: LiveKit
+    postCompileScripts:
+      # The sample chats' pictures (design/talk-samples), in test builds
+      # alone (HEARTH_TEST_SEAMS): a release build never carries them.
+      - name: Talk samples
+        basedOnDependencyAnalysis: false
+        inputFiles:
+          - $(SRCROOT)/../design/talk-samples/person_ada.png
+          - $(SRCROOT)/../design/talk-samples/person_grace.png
+          - $(SRCROOT)/../design/talk-samples/person_me.png
+          - $(SRCROOT)/../design/talk-samples/person_ngozi.png
+          - $(SRCROOT)/../design/talk-samples/person_tunde.png
+          - $(SRCROOT)/../design/talk-samples/scene_beach.png
+          - $(SRCROOT)/../design/talk-samples/scene_cake.png
+          - $(SRCROOT)/../design/talk-samples/scene_city.png
+          - $(SRCROOT)/../design/talk-samples/scene_flowers.png
+          - $(SRCROOT)/../design/talk-samples/scene_food.png
+          - $(SRCROOT)/../design/talk-samples/scene_football.png
+          - $(SRCROOT)/../design/talk-samples/scene_mountains.png
+          - $(SRCROOT)/../design/talk-samples/scene_park.png
+          - $(SRCROOT)/../design/talk-samples/scene_sunset.png
+          - $(SRCROOT)/../design/talk-samples/sticker_sun.png
+          - $(SRCROOT)/../design/talk-samples/video_ada.png
+          - $(SRCROOT)/../design/talk-samples/video_me.png
+        outputFiles:
+          - $(TARGET_BUILD_DIR)/$(UNLOCALIZED_RESOURCES_FOLDER_PATH)/TalkSamples/person_ada.png
+          - $(TARGET_BUILD_DIR)/$(UNLOCALIZED_RESOURCES_FOLDER_PATH)/TalkSamples/person_grace.png
+          - $(TARGET_BUILD_DIR)/$(UNLOCALIZED_RESOURCES_FOLDER_PATH)/TalkSamples/person_me.png
+          - $(TARGET_BUILD_DIR)/$(UNLOCALIZED_RESOURCES_FOLDER_PATH)/TalkSamples/person_ngozi.png
+          - $(TARGET_BUILD_DIR)/$(UNLOCALIZED_RESOURCES_FOLDER_PATH)/TalkSamples/person_tunde.png
+          - $(TARGET_BUILD_DIR)/$(UNLOCALIZED_RESOURCES_FOLDER_PATH)/TalkSamples/scene_beach.png
+          - $(TARGET_BUILD_DIR)/$(UNLOCALIZED_RESOURCES_FOLDER_PATH)/TalkSamples/scene_cake.png
+          - $(TARGET_BUILD_DIR)/$(UNLOCALIZED_RESOURCES_FOLDER_PATH)/TalkSamples/scene_city.png
+          - $(TARGET_BUILD_DIR)/$(UNLOCALIZED_RESOURCES_FOLDER_PATH)/TalkSamples/scene_flowers.png
+          - $(TARGET_BUILD_DIR)/$(UNLOCALIZED_RESOURCES_FOLDER_PATH)/TalkSamples/scene_food.png
+          - $(TARGET_BUILD_DIR)/$(UNLOCALIZED_RESOURCES_FOLDER_PATH)/TalkSamples/scene_football.png
+          - $(TARGET_BUILD_DIR)/$(UNLOCALIZED_RESOURCES_FOLDER_PATH)/TalkSamples/scene_mountains.png
+          - $(TARGET_BUILD_DIR)/$(UNLOCALIZED_RESOURCES_FOLDER_PATH)/TalkSamples/scene_park.png
+          - $(TARGET_BUILD_DIR)/$(UNLOCALIZED_RESOURCES_FOLDER_PATH)/TalkSamples/scene_sunset.png
+          - $(TARGET_BUILD_DIR)/$(UNLOCALIZED_RESOURCES_FOLDER_PATH)/TalkSamples/sticker_sun.png
+          - $(TARGET_BUILD_DIR)/$(UNLOCALIZED_RESOURCES_FOLDER_PATH)/TalkSamples/video_ada.png
+          - $(TARGET_BUILD_DIR)/$(UNLOCALIZED_RESOURCES_FOLDER_PATH)/TalkSamples/video_me.png
+        script: |
+          case " $SWIFT_ACTIVE_COMPILATION_CONDITIONS " in
+            *" HEARTH_TEST_SEAMS "*) ;;
+            *) exit 0 ;;
+          esac
+          dest="$TARGET_BUILD_DIR/$UNLOCALIZED_RESOURCES_FOLDER_PATH/TalkSamples"
+          mkdir -p "$dest"
+          cp "$SRCROOT"/../design/talk-samples/*.png "$dest/"
+    settings:
+      base:
+        PRODUCT_BUNDLE_IDENTIFIER: com.danvics.hearth.talk
+        PRODUCT_NAME: HearthTalk
+        INFOPLIST_FILE: Talk/Info.plist
+        GENERATE_INFOPLIST_FILE: YES
+        INFOPLIST_KEY_CFBundleDisplayName: Hearth Talk
+        ASSETCATALOG_COMPILER_APPICON_NAME: AppIcon
+        INFOPLIST_KEY_LSApplicationCategoryType: public.app-category.social-networking
+        # The same answer as Hearth's (rustls's standard algorithms, the
+        # app not offered in France; release/README.md).
+        INFOPLIST_KEY_ITSAppUsesNonExemptEncryption: NO
+        INFOPLIST_KEY_UILaunchScreen_Generation: YES
+        INFOPLIST_KEY_UISupportedInterfaceOrientations_iPhone: UIInterfaceOrientationPortrait
+        INFOPLIST_KEY_UISupportedInterfaceOrientations_iPad: UIInterfaceOrientationPortrait UIInterfaceOrientationPortraitUpsideDown UIInterfaceOrientationLandscapeLeft UIInterfaceOrientationLandscapeRight
+        TARGETED_DEVICE_FAMILY: "1,2"
+        CODE_SIGN_ENTITLEMENTS: Talk/Talk-iOS.entitlements
+      # APNs' environment: the push entitlement and the token's registration.
+      configs:
+        Debug:
+          HEARTH_APNS_ENVIRONMENT: development
+        Release:
+          HEARTH_APNS_ENVIRONMENT: production
+  TalkUITests:
+    type: bundle.ui-testing
+    supportedDestinations: [iOS]
+    sources: [TalkUITests]
+    dependencies:
+      - target: Talk
+    settings:
+      base:
+        PRODUCT_BUNDLE_IDENTIFIER: com.danvics.hearth.talk.uitests
+        GENERATE_INFOPLIST_FILE: YES
+        TEST_TARGET_NAME: Talk
+        TARGETED_DEVICE_FAMILY: "1,2"
+  HearthUITests:
+    type: bundle.ui-testing
+    supportedDestinations: [iOS, macOS]
+    sources: [HearthUITests]
+    dependencies:
+      - target: Hearth
+    settings:
+      base:
+        PRODUCT_BUNDLE_IDENTIFIER: com.danvics.hearth.uitests
+        GENERATE_INFOPLIST_FILE: YES
+        TEST_TARGET_NAME: Hearth
+        TARGETED_DEVICE_FAMILY: "1,2"
+schemes:
+  Hearth:
+    build:
+      targets:
+        Hearth: all
+        HearthUITests: [test]
+    test:
+      config: Debug
+      targets: [HearthUITests]
+  Talk:
+    build:
+      targets:
+        Talk: all
+        TalkUITests: [test]
+    test:
+      config: Debug
+      targets: [TalkUITests]

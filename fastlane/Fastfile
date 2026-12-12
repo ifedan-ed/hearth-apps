@@ -1,0 +1,355 @@
+# Release builds of the native apps, on GitHub's runners of the public
+# mirror (.github/workflows/release.yml). The shared lanes (signing,
+# building, verifying, uploading) come from app-release at a pinned tag
+# (the actions at its commit); this file only says what Hearth's apps are.
+#
+# A mirror's checkout says hearth.example where Hearth's address goes (the
+# export's filter). A release build writes the real address in first,
+# from HEARTH_RELEASE_HOST (a secret, masked in the log), in exactly the two
+# settings that hold it, in android/app/build.gradle.kts and
+# apple/Config/Hearth.xcconfig (AGENTS.md: written once per platform).
+#
+# Two apps: Hearth and Hearth Talk (an app of its own, apple/Talk and
+# android/talk). Every lane takes app:hearth or app:talk; APPS below says
+# where each keeps its version, its Gradle module, its Xcode scheme and
+# targets. The version is the app's own, for both platforms: hearthVersion
+# and hearthBuild in android/app/build.gradle.kts, talkVersion and
+# talkBuild in android/talk/build.gradle.kts. A build number only goes up,
+# and every release must be above the builds already installed.
+#
+# Output goes to out/<platform>: the signed file (<app>-<version>-<build>),
+# its verification report and version.txt. The workflow seals that folder
+# for the server.
+import_from_git(
+  url: "https://github.com/ifedan-ed/app-release",
+  branch: "v0.1.4",
+  path: "fastlane/Fastfile"
+)
+
+ROOT = File.expand_path("..", __dir__)
+# Hearth's address is written once, in Hearth's own build file; Talk's
+# build reads it from there (android/talk/build.gradle.kts), so it is the
+# one Android file a release writes the host into.
+GRADLE_FILE = File.join(ROOT, "android/app/build.gradle.kts")
+XCCONFIG = File.join(ROOT, "apple/Config/Hearth.xcconfig")
+PLACEHOLDER = "hearth.example"
+TEAM_ID = "BCNM824X74"
+# Each app: its version's file and names, its Gradle module, its Xcode
+# scheme and the targets with their bundle identifiers (apple/project.yml).
+APPS = {
+  "hearth" => {
+    gradle: File.join(ROOT, "android/app/build.gradle.kts"), prefix: "hearth", module: "app", package: "com.danvics.hearth",
+    scheme: "Hearth",
+    targets: { "Hearth" => "com.danvics.hearth", "HearthFiles" => "com.danvics.hearth.files",
+               "HearthCapture" => "com.danvics.hearth.share" }
+  },
+  "talk" => {
+    gradle: File.join(ROOT, "android/talk/build.gradle.kts"), prefix: "talk", module: "talk", package: "com.danvics.hearth.talk",
+    scheme: "Talk",
+    targets: { "Talk" => "com.danvics.hearth.talk" }
+  }
+}.freeze
+APPLE_TARGETS = APPS.fetch("hearth").fetch(:targets)
+
+# The app a lane builds (its option app:hearth or app:talk; required).
+def app_of(options)
+  name = options[:app].to_s
+  APPS.fetch(name) { UI.user_error!("app is #{APPS.keys.join(' or ')}, not #{name.inspect}") }
+end
+
+# An app's version and build from its Android build file.
+def app_version(app)
+  file, prefix = app.fetch(:gradle), app.fetch(:prefix)
+  text = File.read(file)
+  version = text[/^val #{prefix}Version = "([^"]+)"$/, 1]
+  build = text[/^val #{prefix}Build = (\d+)$/, 1]
+  UI.user_error!("#{file}: no #{prefix}Version or #{prefix}Build") unless version && build
+  [version, Integer(build)]
+end
+
+# Hearth's version (the listing and Play, which are Hearth's alone).
+def hearth_version
+  app_version(APPS.fetch("hearth"))
+end
+
+# Writes Hearth's real host over the placeholder on the lines that set
+# it (`settings`: patterns whose group 1 precedes the host and group 2
+# follows it), each of which must match exactly once. A moved or renamed
+# setting fails the release, never an app built for hearth.example;
+# comments that mention the placeholder are left alone.
+def write_host(path, settings)
+  host = required_env("HEARTH_RELEASE_HOST")
+  text = File.read(path)
+  settings.each do |pattern|
+    found = text.scan(pattern).size
+    UI.user_error!("#{path}: #{found} lines match #{pattern.source}, expected 1") unless found == 1
+    text = text.sub(pattern) { "#{Regexp.last_match(1)}#{host}#{Regexp.last_match(2)}" }
+  end
+  File.write(path, text)
+end
+
+# The push setting (hearth.push): Firebase's google-services.json, kept
+# out of git (it lists the owner's other apps) and handed to the release
+# as the environment's HEARTH_FIREBASE_JSON_B64, written here to a file
+# outside the checkout for Gradle to read.
+def push_file
+  require "base64"
+  require "tmpdir"
+  path = File.join(Dir.tmpdir, "hearth-google-services.json")
+  File.binwrite(path, Base64.strict_decode64(required_env("HEARTH_FIREBASE_JSON_B64")))
+  path
+end
+
+# The lines that hold Hearth's address, per platform.
+ANDROID_HOST = [/^(val hearthOrigin = "https:\/\/)#{Regexp.escape(PLACEHOLDER)}(")$/].freeze
+APPLE_HOST = [
+  /^(HEARTH_ORIGIN = https:\/\$\(\)\/)#{Regexp.escape(PLACEHOLDER)}()$/,
+  /^(HEARTH_HOST = )#{Regexp.escape(PLACEHOLDER)}()$/
+].freeze
+
+# The Gradle on PATH, put there by the workflow's setup-gradle step.
+def gradle_on_path
+  path = ENV.fetch("PATH").split(File::PATH_SEPARATOR).map { |d| File.join(d, "gradle") }.find { |f| File.executable?(f) }
+  UI.user_error!("no gradle on PATH") unless path
+  path
+end
+
+def out_dir(platform)
+  dir = File.join(ROOT, "out", platform)
+  FileUtils.mkdir_p(dir)
+  dir
+end
+
+def write_version(dir, version, build)
+  commit = ENV.fetch("GITHUB_SHA", "")[0, 12]
+  File.write(File.join(dir, "version.txt"), "Version=#{version}\nBuild=#{build}\nMirrorCommit=#{commit}\n")
+end
+
+# The in-app updater's permission, which Play's build must not declare.
+INSTALL_PERMISSION = "android.permission.REQUEST_INSTALL_PACKAGES"
+
+# Fails the lane when an AAB's base manifest declares INSTALL_PERMISSION.
+# The manifest is protobuf in an AAB, but a permission's name is stored
+# as plain text in it, so finding the name is finding the declaration.
+def refuse_install_permission(aab)
+  manifest = sh("unzip", "-p", aab, "base/manifest/AndroidManifest.xml", log: false)
+  UI.user_error!("#{File.basename(aab)} declares #{INSTALL_PERMISSION}") if manifest.b.include?(INSTALL_PERMISSION)
+  UI.success("#{File.basename(aab)}: no #{INSTALL_PERMISSION}")
+end
+
+# The tracks a Play upload may name.
+PLAY_TRACKS = %w[internal alpha beta production].freeze
+
+platform :android do
+  # An app's release APK for arm64-v8a (phones), signed with the release
+  # key (the same for both apps: Talk shares Hearth's signer), checked
+  # against the expected signer. Options: app (hearth or talk).
+  lane :release do |options|
+    app = app_of(options)
+    version, build = app_version(app)
+    write_host(GRADLE_FILE, ANDROID_HOST)
+    apk = signed_build(
+      project_dir: File.join(ROOT, "android"),
+      module: app.fetch(:module),
+      task: "assemble",
+      # The APK on Get the apps: the in-app updater and its permission
+      # (docs/decisions.md, "In-app updates"); speedLane off: no test
+      # switch in what ships.
+      properties: { "hearth.abis" => "arm64-v8a", "hearth.distribution" => "direct", "hearth.speedLane" => "off", "hearth.push" => push_file },
+      flags: "--no-daemon --console=plain",
+      # The app has no wrapper jar in git (AGENTS.md): the runner's Gradle
+      # (setup-gradle, the pinned 8.14.3).
+      gradle_path: gradle_on_path
+    )
+    dir = out_dir("android")
+    name = "#{app.fetch(:prefix)}-#{version}-#{build}.apk"
+    FileUtils.cp(apk, File.join(dir, name))
+    verify_apk(apk: File.join(dir, name), report: File.join(dir, "#{name}.verify.txt"))
+    write_version(dir, version, build)
+  end
+
+  # The app's Google Play build as an AAB (app:hearth or app:talk),
+  # uploaded to a Google Play track (track:, which release.sh always names:
+  # production unless --play-track says otherwise) as a draft: Maintainer sends
+  # it for review in the Play Console. The signed AAB is kept in
+  # out/android whatever the upload does: a new Play app takes its first
+  # bundle only by hand in the Console, so the release script brings the
+  # file back to the server for that. The upload's outcome (uploaded, or
+  # Play's exact error) is written to out/android/play-upload.txt; a
+  # refused upload still fails the lane.
+  lane :play do |options|
+    app = app_of(options)
+    track = options[:track].to_s
+    UI.user_error!("track is #{PLAY_TRACKS.join(', ')}, not #{track.inspect}") unless PLAY_TRACKS.include?(track)
+    version, build = app_version(app)
+    write_host(GRADLE_FILE, ANDROID_HOST)
+    aab = signed_build(
+      project_dir: File.join(ROOT, "android"),
+      module: app.fetch(:module),
+      task: "bundle",
+      # Play's build: no in-app updater, no REQUEST_INSTALL_PACKAGES
+      # (Play updates the app; docs/decisions.md, "In-app updates");
+      # speedLane off: no test switch in what ships.
+      properties: { "hearth.abis" => "arm64-v8a", "hearth.distribution" => "play", "hearth.speedLane" => "off", "hearth.push" => push_file },
+      flags: "--no-daemon --console=plain",
+      # The app has no wrapper jar in git (AGENTS.md): the runner's Gradle
+      # (setup-gradle, the pinned 8.14.3).
+      gradle_path: gradle_on_path
+    )
+    dir = out_dir("android")
+    kept = File.join(dir, "#{app.fetch(:prefix)}-#{version}-#{build}.aab")
+    FileUtils.cp(aab, kept)
+    refuse_install_permission(kept)
+    report = File.join(dir, "play-upload.txt")
+    begin
+      play_upload(package_name: app.fetch(:package), aab: kept, track: track, release_status: "draft")
+      File.write(report, "uploaded #{app.fetch(:package)} #{version} (#{build}) to #{track}, draft\n")
+    rescue StandardError => e
+      File.write(report, "refused #{app.fetch(:package)} #{version} (#{build}): #{e.message}\n")
+      raise
+    end
+  end
+
+  # An app's Google Play store listing (app:hearth or app:talk): the text,
+  # icon, feature graphic and screenshots in fastlane/play/<app>/en-US
+  # (supply's layout), then the contact details (PLAY_CONTACT_EMAIL,
+  # PLAY_CONTACT_WEBSITE), which supply does not send. Never a bundle, a
+  # track or a submission. Runs on the maintainer's machine
+  # (release/play-listing.sh) with PLAY_JSON_KEY; the contact comes from
+  # the environment because the publisher's address is not in the public
+  # copy.
+  lane :listing do |options|
+    app = app_of(options)
+    dir = File.join(ROOT, "fastlane", "play", options[:app].to_s)
+    supply(
+      package_name: app.fetch(:package),
+      json_key_data: required_env("PLAY_JSON_KEY"),
+      metadata_path: dir,
+      # supply hangs a listing on a release: it needs one on this track
+      # (an app's first --play upload makes it), and changes nothing in it.
+      track: "production",
+      skip_upload_apk: true,
+      skip_upload_aab: true,
+      skip_upload_changelogs: true,
+      sync_image_upload: true
+    )
+    play_details(app.fetch(:package))
+  end
+end
+
+# Writes an app's contact email and website (Play's app details) from
+# PLAY_CONTACT_EMAIL and PLAY_CONTACT_WEBSITE, in an edit of its own. The
+# Android Publisher client is the one supply itself uses.
+def play_details(package)
+  require "googleauth"
+  require "google/apis/androidpublisher_v3"
+  service = Google::Apis::AndroidpublisherV3::AndroidPublisherService.new
+  service.authorization = Google::Auth::ServiceAccountCredentials.make_creds(
+    json_key_io: StringIO.new(required_env("PLAY_JSON_KEY")),
+    scope: "https://www.googleapis.com/auth/androidpublisher"
+  )
+  edit = service.insert_edit(package)
+  details = Google::Apis::AndroidpublisherV3::AppDetails.new(
+    default_language: "en-US", contact_email: required_env("PLAY_CONTACT_EMAIL"), contact_website: required_env("PLAY_CONTACT_WEBSITE")
+  )
+  service.update_edit_detail(package, edit.id, details)
+  service.commit_edit(package, edit.id)
+  UI.success("#{package}: contact details written")
+end
+
+platform :ios do
+  # The iPhone and iPad app, ad hoc (the registered devices) or for the
+  # App Store (TestFlight). The core's XCFramework and the Xcode project
+  # are made by the workflow before this lane (ci/apple/build-core.sh,
+  # ci/apple/use-core.sh, xcodegen).
+  #
+  # Options: app (hearth or talk), type ("adhoc" or "appstore"), renew
+  # (new profiles, e.g. after a device was registered).
+  lane :release do |options|
+    app = app_of(options)
+    type = options.fetch(:type)
+    # The in-app updater (docs/decisions.md, "In-app updates"): on for an
+    # ad hoc build installed from Hearth, off for the App Store's, which
+    # Apple updates. Written for each type here, never left to the
+    # xcconfig's default.
+    updater = { "adhoc" => "YES", "appstore" => "NO" }.fetch(type)
+    version, build = app_version(app)
+    write_host(XCCONFIG, APPLE_HOST)
+    profiles = signing(bundle_ids: app.fetch(:targets).values, type: type, renew: options[:renew].to_s == "true")
+    dir = out_dir("ios")
+    name = "#{app.fetch(:prefix)}-#{version}-#{build}"
+    ipa = build(
+      project: File.join(ROOT, "apple/Hearth.xcodeproj"),
+      scheme: app.fetch(:scheme),
+      configuration: "Release",
+      targets: app.fetch(:targets),
+      profiles: profiles,
+      team_id: TEAM_ID,
+      type: type,
+      output_directory: dir,
+      # One version for both platforms: the Android file's. (Talk has no
+      # updater; HEARTH_UPDATER is Hearth's setting and Talk ignores it.)
+      xcargs: "MARKETING_VERSION=#{version} CURRENT_PROJECT_VERSION=#{build} HEARTH_UPDATER=#{updater}"
+    )
+    final = File.join(dir, "#{name}.ipa")
+    FileUtils.mv(ipa, final)
+    verify_ipa(ipa: final, team_id: TEAM_ID, type: type, report: File.join(dir, "#{name}.ipa.verify.txt"))
+    write_version(dir, version, build)
+    testflight_upload(ipa: final) if type == "appstore"
+  end
+
+  # The App Store listing: the text (fastlane/metadata), the screenshots
+  # (fastlane/screenshots), the age rating (fastlane/rating_config.json)
+  # and App Review's details, uploaded to the version hearthVersion names.
+  # Never a binary and never a submission: Maintainer sends it for review in
+  # App Store Connect. Runs on the maintainer's machine, not in the
+  # mirror's CI, because App Review's demo account and contact are private:
+  # they come from the environment (REVIEW_SERVER, REVIEW_DEMO_USER,
+  # REVIEW_DEMO_PASSWORD, REVIEW_FIRST_NAME, REVIEW_LAST_NAME, REVIEW_PHONE, REVIEW_EMAIL; the
+  # contact may be left empty until it is known). The notes are public
+  # (fastlane/review_notes.txt).
+  #
+  # Options: screenshots ("true" uploads them too, replacing those there).
+  #
+  # Options: app (hearth, the default, or talk: its own fastlane/*-talk
+  # text, screenshots and notes; the age rating is the same file).
+  lane :listing do |options|
+    name = (options[:app] || "hearth").to_s
+    app = app_of(app: name)
+    version, = app_version(app)
+    own = name == "hearth" ? "" : "-#{name}"
+    shots = options[:screenshots].to_s == "true"
+    review = {
+      demo_user: required_env("REVIEW_DEMO_USER"),
+      demo_password: required_env("REVIEW_DEMO_PASSWORD"),
+      # The demo server's address is private: the public notes end with
+      # it, from the environment.
+      notes: "#{File.read(File.join(ROOT, "fastlane", "review_notes#{own}.txt")).strip}\n\nServer: #{required_env('REVIEW_SERVER')}"
+    }
+    { first_name: "REVIEW_FIRST_NAME", last_name: "REVIEW_LAST_NAME",
+      phone_number: "REVIEW_PHONE", email_address: "REVIEW_EMAIL" }.each do |key, name|
+      review[key] = ENV[name] unless ENV[name].to_s.empty?
+    end
+    deliver(
+      api_key: asc_api_key,
+      app_identifier: app.fetch(:package),
+      platform: "ios",
+      app_version: version,
+      # Each language the app's listing holds (Hearth Talk's primary one,
+      # chosen in App Store Connect, is en-GB).
+      languages: Dir.children(File.join(ROOT, "fastlane", "metadata#{own}")).select { |d| d =~ /\A[a-z]{2}-[A-Z]{2}\z/ }.sort,
+      metadata_path: File.join(ROOT, "fastlane", "metadata#{own}"),
+      screenshots_path: File.join(ROOT, "fastlane", "screenshots#{own}"),
+      app_rating_config_path: File.join(ROOT, "fastlane", "rating_config.json"),
+      app_review_information: review,
+      skip_binary_upload: true,
+      skip_screenshots: !shots,
+      overwrite_screenshots: shots,
+      submit_for_review: false,
+      automatic_release: false,
+      run_precheck_before_submit: false,
+      # No HTML preview to confirm: the text is reviewed in git.
+      force: true
+    )
+  end
+end

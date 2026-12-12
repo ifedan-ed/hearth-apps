@@ -1,0 +1,196 @@
+// Sharing one file or folder: its link (role, password, end date), the
+// people it is shared with (role, may share on), adding someone, and a
+// copy sent through the system's share sheet.
+
+import HearthCore
+import HearthKit
+import SwiftUI
+
+struct SharingView: View {
+    @State var model: SharingModel
+    let files: FilesModel
+    /// Handed in (a sheet's content).
+    let presenter: Presenter
+    @Environment(\.colours) private var colours
+    @State private var find = ""
+    @State private var newRole = ShareRole.view
+    @State private var password = ""
+    @State private var copy: URL?
+    @State private var fetching = false
+
+    var body: some View {
+        ScrollViewReader { proxy in
+            form
+                // The people found are listed under the field. With a link
+                // above it the field sits low on a phone, and the list came
+                // up behind the keyboard: nothing seemed to be found. The
+                // field goes to the top as soon as there is someone to show.
+                .onChange(of: model.found.count) { _, count in
+                    guard count > 0 else { return }
+                    withAnimation { proxy.scrollTo(Self.findRow, anchor: .top) }
+                }
+        }
+    }
+
+    /// The Add people field's row, to scroll to.
+    private static let findRow = "sharing.find.row"
+
+    private var form: some View {
+        Form {
+            Section("Link") { linkSection }
+            Section("People") { peopleSection }
+            if !model.entry.isDir {
+                Section { sendCopy }
+            }
+            if let error = model.error {
+                Text(error)
+                    .foregroundStyle(Color(colours.danger))
+                    .accessibilityIdentifier("sharing.error")
+            }
+        }
+        .formStyle(.grouped)
+        .navigationTitle(model.entry.name)
+        #if os(iOS)
+        .navigationBarTitleDisplayMode(.inline)
+        #endif
+        .toolbar {
+            ToolbarItem(placement: .confirmationAction) {
+                Button("Done") { presenter.sharing = nil }
+                    .accessibilityIdentifier("sharing.done")
+            }
+        }
+        .disabled(model.busy && !model.loaded)
+        .task { await model.load() }
+    }
+
+    @ViewBuilder private var linkSection: some View {
+        if let link = model.links.first {
+            if let url = URL(string: link.url), !link.url.isEmpty {
+                ShareLink(item: url) {
+                    Label(link.url, systemImage: "link").lineLimit(1)
+                }
+                .accessibilityIdentifier("sharing.link")
+            }
+            Picker("Access", selection: Binding(get: { link.role }, set: { r in Task { await model.setRole(link, r) } })) {
+                ForEach(model.linkRoles, id: \.self) { Text(SharingModel.name($0)).tag($0) }
+            }
+            .accessibilityIdentifier("sharing.link.role")
+            HStack {
+                // A link's password is no credential of the person's: they
+                // make it up here to pass on with the link, so it is typed
+                // in sight (as the Android app has it) in a
+                // plain field. As a secure field it made the whole form a
+                // sign-in to the system, which then offered the saved
+                // Passwords over Add people below.
+                TextField(link.hasPassword ? "Password set" : "Password", text: $password)
+                    .autocorrectionDisabled()
+                    #if os(iOS)
+                    .textInputAutocapitalization(.never)
+                    .keyboardType(.asciiCapable)
+                    #endif
+                    .accessibilityIdentifier("sharing.password")
+                Button(password.isEmpty && link.hasPassword ? "Remove" : "Set") {
+                    let p = password
+                    password = ""
+                    Task { await model.setPassword(link, p) }
+                }
+                .disabled(password.isEmpty && !link.hasPassword)
+                .accessibilityIdentifier("sharing.password.set")
+            }
+            Toggle("End date", isOn: Binding(
+                get: { link.expiresMs > 0 },
+                set: { on in Task { await model.setExpiry(link, on ? Date().addingTimeInterval(7 * 86_400) : nil) } }))
+                .accessibilityIdentifier("sharing.expires")
+            if link.expiresMs > 0 {
+                DatePicker("Ends", selection: Binding(
+                    get: { Date(timeIntervalSince1970: Double(link.expiresMs) / 1000) },
+                    set: { d in Task { await model.setExpiry(link, d) } }),
+                    in: Date()..., displayedComponents: .date)
+            }
+            Button("Delete link", role: .destructive) { Task { await model.stop(link) } }
+                .accessibilityIdentifier("sharing.link.delete")
+        } else {
+            Button("Create link", systemImage: "link.badge.plus") { Task { await model.makeLink() } }
+                .disabled(!model.entry.mayShare)
+                .accessibilityIdentifier("sharing.createlink")
+        }
+    }
+
+    @ViewBuilder private var peopleSection: some View {
+        ForEach(model.people, id: \.id) { s in
+            VStack(alignment: .leading) {
+                Picker(s.withName, selection: Binding(get: { s.role }, set: { r in Task { await model.setRole(s, r) } })) {
+                    ForEach(model.personRoles + (s.role == .custom ? [.custom] : []), id: \.self) {
+                        Text(SharingModel.name($0)).tag($0)
+                    }
+                }
+                .accessibilityIdentifier("sharing.person.\(s.withName)")
+                Toggle("May share on", isOn: Binding(get: { s.reshare }, set: { on in Task { await model.setReshare(s, on) } }))
+                    .font(.footnote)
+                    .accessibilityIdentifier("sharing.reshare.\(s.withName)")
+            }
+            .swipeActions {
+                Button("Remove", role: .destructive) { Task { await model.stop(s) } }
+            }
+            .contextMenu {
+                Button("Stop sharing", role: .destructive) { Task { await model.stop(s) } }
+            }
+        }
+        if model.entry.mayShare {
+            TextField("Add people", text: $find)
+                .autocorrectionDisabled()
+                #if os(iOS)
+                // A person's name (or address): .emailAddress made iOS
+                // take the field for a sign-in and offer passwords.
+                .textContentType(.name)
+                .textInputAutocapitalization(.never)
+                #endif
+                .onChange(of: find) { model.find(find) }
+                .accessibilityIdentifier("sharing.find")
+                .id(Self.findRow)
+            if !model.found.isEmpty {
+                Picker("Role", selection: $newRole) {
+                    ForEach(model.personRoles, id: \.self) { Text(SharingModel.name($0)).tag($0) }
+                }
+                ForEach(model.found, id: \.name) { who in
+                    Button {
+                        find = ""
+                        Task { await model.add(who, role: newRole) }
+                    } label: {
+                        VStack(alignment: .leading) {
+                            Text(who.name)
+                            if !who.sub.isEmpty {
+                                Text(who.sub).font(.footnote).foregroundStyle(Color(colours.muted))
+                            }
+                        }
+                    }
+                    .accessibilityIdentifier("sharing.found.\(who.name)")
+                }
+            }
+        }
+    }
+
+    /// A copy of the file through the system's share sheet (AirDrop, Mail,
+    /// Messages): fetched first, then offered.
+    @ViewBuilder private var sendCopy: some View {
+        if let copy {
+            ShareLink(item: copy) { Label("Send a copy", systemImage: "square.and.arrow.up") }
+                .accessibilityIdentifier("sharing.sendcopy")
+        } else {
+            Button {
+                fetching = true
+                Task {
+                    copy = await files.localCopy(model.entry)
+                    fetching = false
+                }
+            } label: {
+                HStack {
+                    Label("Send a copy", systemImage: "square.and.arrow.up")
+                    if fetching { Spacer(); ProgressView() }
+                }
+            }
+            .disabled(fetching)
+            .accessibilityIdentifier("sharing.sendcopy")
+        }
+    }
+}

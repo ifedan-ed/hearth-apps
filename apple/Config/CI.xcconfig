@@ -1,0 +1,24 @@
+// Test builds on GitHub's runners (.github/workflows/apple.yml), given to
+// xcodebuild with -xcconfig: signed to run locally (ad hoc), with no team
+// and no provisioning profile, since the public mirror holds no signing
+// key. The simulator honours the app's entitlements under an ad hoc
+// signature; macOS refuses the restricted ones (Keychain groups,
+// associated domains, App Groups) without a profile, so the Mac test build
+// runs with the sandbox and network only, and its UI tests keep the
+// session in a file (HEARTH_TEST_STORAGE).
+//
+// The UI tests' launch settings are compiled in for every configuration
+// built with this file, so the speed budgets run on an optimised (Release)
+// build too. Xcode Cloud's release builds never use this file.
+DEVELOPMENT_TEAM =
+CODE_SIGN_STYLE = Manual
+CODE_SIGN_IDENTITY = -
+PROVISIONING_PROFILE_SPECIFIER =
+CODE_SIGN_ENTITLEMENTS[sdk=macosx*] = Hearth/Hearth-macOS-test.entitlements
+SWIFT_ACTIVE_COMPILATION_CONDITIONS = $(inherited) HEARTH_TEST_SEAMS
+// Only the runner's architecture: the core's simulator slice is arm64
+// (Apple silicon), and a test build needs no other.
+ONLY_ACTIVE_ARCH = YES
+// The in-app updater on, as in an ad hoc build (its UI test offers a
+// build from the stand-in).
+HEARTH_UPDATER = YES

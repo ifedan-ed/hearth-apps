@@ -1,0 +1,114 @@
+<?xml version="1.0" encoding="utf-8"?>
+<!-- Hearth Talk for Android. No backup: the session and Talk's key are
+     sealed to this device, and the chats are Hearth's. -->
+<manifest xmlns:android="http://schemas.android.com/apk/res/android"
+    xmlns:tools="http://schemas.android.com/tools">
+
+    <uses-permission android:name="android.permission.INTERNET" />
+    <uses-permission android:name="android.permission.ACCESS_NETWORK_STATE" />
+    <!-- Voice notes and calls. -->
+    <uses-permission android:name="android.permission.RECORD_AUDIO" />
+    <uses-permission android:name="android.permission.CAMERA" />
+    <uses-permission android:name="android.permission.MODIFY_AUDIO_SETTINGS" />
+    <uses-permission android:name="android.permission.BLUETOOTH_CONNECT" />
+    <!-- Calls in the system's own call handling (a self-managed
+         ConnectionService), kept while behind other apps. -->
+    <uses-permission android:name="android.permission.MANAGE_OWN_CALLS" />
+    <uses-permission android:name="android.permission.FOREGROUND_SERVICE" />
+    <uses-permission android:name="android.permission.FOREGROUND_SERVICE_PHONE_CALL" />
+    <uses-permission android:name="android.permission.USE_FULL_SCREEN_INTENT" />
+    <uses-permission android:name="android.permission.POST_NOTIFICATIONS" />
+    <!-- No photo permission: photos come through the system's photo
+         picker (PickVisualMedia), which needs none. -->
+
+    <uses-feature android:name="android.hardware.camera" android:required="false" />
+    <uses-feature android:name="android.hardware.microphone" android:required="false" />
+
+    <!-- Hearth itself: whether it is signed in here (the sign-in handoff). -->
+    <queries>
+        <package android:name="com.danvics.hearth" />
+    </queries>
+
+    <application
+        android:name=".app.TalkApplication"
+        android:allowBackup="false"
+        android:dataExtractionRules="@xml/data_extraction_rules"
+        android:icon="@mipmap/ic_launcher"
+        android:label="@string/app_name"
+        android:supportsRtl="true"
+        android:theme="@style/Theme.Talk">
+
+        <!-- Never showWhenLocked or turnScreenOn here: the activity sets
+             them itself only while a call rings or is live, and then draws
+             only the call (platform/LockScreen.kt). -->
+        <activity
+            android:name=".app.TalkActivity"
+            android:exported="true"
+            android:launchMode="singleTask"
+            android:windowSoftInputMode="adjustResize">
+            <intent-filter>
+                <action android:name="android.intent.action.MAIN" />
+                <category android:name="android.intent.category.LAUNCHER" />
+            </intent-filter>
+        </activity>
+
+        <!-- A Talk meeting's link (https://<Hearth>/meet/<token>): joined
+             here, as oneself or as a guest. Hearth's assetlinks.json names
+             Talk for these paths alone (Hearth's own app does not claim
+             them), so the system opens them here once verified. -->
+        <activity
+            android:name=".meet.MeetingActivity"
+            android:exported="true"
+            android:launchMode="singleTop"
+            android:windowSoftInputMode="adjustResize">
+            <intent-filter android:autoVerify="true">
+                <action android:name="android.intent.action.VIEW" />
+                <category android:name="android.intent.category.DEFAULT" />
+                <category android:name="android.intent.category.BROWSABLE" />
+                <data android:scheme="https" />
+                <data android:host="${hearthHost}" />
+                <data android:host="${hearthPublicHost}" />
+                <data android:pathPrefix="/meet/" />
+            </intent-filter>
+        </activity>
+
+        <!-- The system's door to Talk's calls. -->
+        <service
+            android:name=".platform.TalkConnectionService"
+            android:exported="true"
+            android:permission="android.permission.BIND_TELECOM_CONNECTION_SERVICE">
+            <intent-filter>
+                <action android:name="android.telecom.ConnectionService" />
+            </intent-filter>
+        </service>
+        <!-- The call's foreground service and its notification's actions. -->
+        <service
+            android:name=".platform.CallService"
+            android:exported="false"
+            android:foregroundServiceType="phoneCall" />
+
+        <!-- The camera's photo for a chat. -->
+        <provider
+            android:name="androidx.core.content.FileProvider"
+            android:authorities="${applicationId}.camera"
+            android:exported="false"
+            android:grantUriPermissions="true">
+            <meta-data android:name="android.support.FILE_PROVIDER_PATHS" android:resource="@xml/camera_paths" />
+        </provider>
+
+        <!-- Firebase is set up by the app from the build's own values
+             (platform/Push.kt), not by Firebase's start-up provider from
+             resources Google's Gradle plugin would write. -->
+        <provider
+            android:name="com.google.firebase.provider.FirebaseInitProvider"
+            android:authorities="${applicationId}.firebaseinitprovider"
+            tools:node="remove" />
+
+        <!-- Push: what rings a closed app (platform/TalkPushService.kt). -->
+        <service android:name=".platform.TalkPushService" android:exported="false">
+            <intent-filter>
+                <action android:name="com.google.firebase.MESSAGING_EVENT" />
+            </intent-filter>
+        </service>
+    </application>
+</manifest>

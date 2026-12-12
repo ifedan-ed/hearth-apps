@@ -1,0 +1,478 @@
+// Hearth's web screens in the app's own frame (docs/design.md, "Web
+// screens"): the areas not native yet (Mail, Calendar, the others) and
+// public links. One WKWebView per place, kept for the session, so coming
+// back to a place shows it as it was, at once. The view tells Hearth's
+// page it is inside the app ("HearthApp/<version>" in its user agent):
+// the page leaves out its own header and follows the device's theme, and
+// the app's navigation bar stands in its place, so it never reads as a
+// browser.
+
+import HearthCore
+import HearthKit
+import SwiftUI
+import WebKit
+#if os(iOS)
+import UIKit
+#else
+import AppKit
+#endif
+
+/// One web place: its view and what its screen draws from.
+@MainActor
+@Observable
+final class WebPlace: NSObject, WKNavigationDelegate {
+    @ObservationIgnored let view: WKWebView
+    /// Its first page was asked for.
+    private(set) var started = false
+    /// A page is loading (the bar's thin progress line).
+    private(set) var loading = false
+    /// Some page has painted: until then the view stays hidden on the
+    /// theme's ground (no white page before the first paint).
+    private(set) var painted = false
+    /// The page's own title (WKWebView.title, observed): what the bar
+    /// shows over a page that moves by itself (WebScreenView followsPage).
+    private(set) var pageTitle: String?
+    @ObservationIgnored private var titleWatch: NSKeyValueObservation?
+    /// The page has somewhere to go back to (a book opened from Library,
+    /// a mail from its list): the bar shows back (WebScreenView).
+    private(set) var canGoBack = false
+    /// Hearth, by its origin: the pages this view keeps (nil: any).
+    @ObservationIgnored private let hearth: LinkRouter?
+    @ObservationIgnored private var backWatch: NSKeyValueObservation?
+    /// How much of the view's foot the app covers, in points (CSS
+    /// pixels): the tab bar and the home indicator. Hearth's page keeps
+    /// its last content and its foot bars above it (--app-bottom-inset,
+    /// web/src/lib/inApp.ts). Nil until the screen has measured it.
+    @ObservationIgnored private var bottomInset: CGFloat?
+    /// The keyboard is up: it covers the bar, and the page's own keyboard
+    /// handling keeps its fields clear of it.
+    @ObservationIgnored private var keyboardUp = false
+
+    init(hearth: LinkRouter?) {
+        self.hearth = hearth
+        let config = WKWebViewConfiguration()
+        #if os(iOS)
+        config.applicationNameForUserAgent = "Mobile/15E148 HearthApp/\(Self.version)"
+        #else
+        config.applicationNameForUserAgent = "HearthApp/\(Self.version)"
+        #endif
+        view = WKWebView(frame: .zero, configuration: config)
+        super.init()
+        view.navigationDelegate = self
+        view.allowsBackForwardNavigationGestures = true
+        titleWatch = view.observe(\.title, options: [.new]) { [weak self] view, _ in
+            let title = view.title
+            Task { @MainActor in self?.pageTitle = title }
+        }
+        #if os(iOS)
+        view.isOpaque = false
+        view.backgroundColor = .clear
+        view.scrollView.backgroundColor = .clear
+        refresh.addAction(UIAction { [weak self] action in
+            self?.view.reload()
+            (action.sender as? UIRefreshControl)?.endRefreshing()
+        }, for: .valueChanged)
+        view.scrollView.refreshControl = refresh
+        // An office document's page is the editor alone, filling the
+        // view and scrolling its own canvas: the view's outer scrolling
+        // is switched off while one is shown (officeShown).
+        urlWatch = view.observe(\.url, options: [.initial, .new]) { [weak self] view, _ in
+            let path = view.url?.path ?? ""
+            Task { @MainActor in self?.officeShown(WebPlace.isOffice(path)) }
+        }
+        FormBar.hide(in: view)
+        NotificationCenter.default.addObserver(self, selector: #selector(keyboard(_:)), name: UIResponder.keyboardWillShowNotification, object: nil)
+        NotificationCenter.default.addObserver(self, selector: #selector(keyboard(_:)), name: UIResponder.keyboardWillHideNotification, object: nil)
+        #endif
+        backWatch = view.observe(\.canGoBack, options: [.initial, .new]) { [weak self] view, _ in
+            MainActor.assumeIsolated { self?.canGoBack = view.canGoBack }
+        }
+    }
+
+    #if os(iOS)
+    /// The view's own pull to refresh, kept to put back after an editor.
+    @ObservationIgnored private let refresh = UIRefreshControl()
+    @ObservationIgnored private var urlWatch: NSKeyValueObservation?
+
+    /// An office document is (or is no longer) what the page shows. The
+    /// editor draws and scrolls the document itself inside a frame that
+    /// fills the page, so the view's outer scrolling has nothing to move:
+    /// left on, a drag in the document also pulled the whole page (its
+    /// bounce and pull to refresh), the page pinned its frame back to
+    /// what was seen, and the document shook while it scrolled (Maintainer,
+    /// 2026-12-06). Off for the editor; as it was for every other page.
+    private func officeShown(_ shown: Bool) {
+        let scroll = view.scrollView
+        scroll.isScrollEnabled = !shown
+        scroll.bounces = !shown
+        scroll.refreshControl = shown ? nil : refresh
+        if shown { scroll.setContentOffset(.zero, animated: false) }
+    }
+    #endif
+
+    /// Whether `path` is an office document's page (Hearth's /office/<id>).
+    nonisolated static func isOffice(_ path: String) -> Bool { path.hasPrefix("/office/") }
+
+    /// The page's title is no longer the one to show (the kept page,
+    /// about to move to another file); the next title the page sets is.
+    func forgetTitle() { pageTitle = nil }
+
+    /// Sets the covered foot (the screen measures it) and tells the page
+    /// when it changes.
+    func setBottomInset(_ points: CGFloat) {
+        let rounded = points.rounded(.up)
+        guard rounded != bottomInset else { return }
+        bottomInset = rounded
+        applyInset()
+    }
+
+    /// Tells the page shown the covered foot (again after each new page):
+    /// none while the keyboard is up.
+    private func applyInset() {
+        guard let bottomInset else { return }
+        let px = keyboardUp ? 0 : Int(bottomInset)
+        view.evaluateJavaScript("document.documentElement.style.setProperty('--app-bottom-inset','\(px)px')", completionHandler: nil)
+    }
+
+    #if os(iOS)
+    @objc private func keyboard(_ note: Notification) {
+        keyboardUp = note.name == UIResponder.keyboardWillShowNotification
+        applyInset()
+    }
+    #endif
+
+    /// Loads `request` once.
+    func start(_ request: URLRequest) {
+        guard !started else { return }
+        started = true
+        view.load(request)
+    }
+
+    static var version: String {
+        Bundle.main.object(forInfoDictionaryKey: "CFBundleShortVersionString") as? String ?? "0"
+    }
+
+    // MARK: WKNavigationDelegate
+
+    func webView(_ webView: WKWebView, didStartProvisionalNavigation navigation: WKNavigation!) {
+        loading = true
+    }
+
+    func webView(_ webView: WKWebView, didCommit navigation: WKNavigation!) {
+        // Every new page learns the bar's height before it is seen.
+        applyInset()
+        painted = true
+    }
+
+    func webView(_ webView: WKWebView, didFinish navigation: WKNavigation!) {
+        loading = false
+        painted = true
+        finished?(true)
+        finished = nil
+    }
+
+    /// Told once when the first page has loaded, or failed to (the web
+    /// session's sign-in, WebPlaces.open).
+    @ObservationIgnored var finished: ((Bool) -> Void)?
+
+    func webView(_ webView: WKWebView, didFail navigation: WKNavigation!, withError error: Error) {
+        loading = false
+        finished?(false)
+        finished = nil
+    }
+
+    func webView(_ webView: WKWebView, didFailProvisionalNavigation navigation: WKNavigation!, withError error: Error) {
+        loading = false
+        finished?(false)
+        finished = nil
+    }
+
+    /// Pages of this Hearth stay in the view; a link elsewhere opens in
+    /// the browser. Hearth is its origin (LinkRouter.holds): the same
+    /// host over http or on another port is elsewhere, and never loads
+    /// in the view that carries the session.
+    func webView(_ webView: WKWebView, decidePolicyFor action: WKNavigationAction) async -> WKNavigationActionPolicy {
+        guard let hearth, action.targetFrame?.isMainFrame ?? true, let url = action.request.url,
+              url.scheme == "http" || url.scheme == "https", !hearth.holds(url)
+        else { return .allow }
+        #if os(iOS)
+        await UIApplication.shared.open(url)
+        #else
+        NSWorkspace.shared.open(url)
+        #endif
+        return .cancel
+    }
+}
+
+/// The session's web places, by key ("app.mail", "link./talk/r/42").
+@MainActor
+@Observable
+final class WebPlaces {
+    @ObservationIgnored private var places: [String: WebPlace] = [:]
+    /// Hearth, by its origin: what every place keeps its pages to.
+    @ObservationIgnored let hearth: LinkRouter?
+
+    init(hearth: LinkRouter?) {
+        self.hearth = hearth
+    }
+
+    /// The place `key`, made on first use.
+    func place(_ key: String) -> WebPlace {
+        if let p = places[key] { return p }
+        let p = WebPlace(hearth: hearth)
+        places[key] = p
+        return p
+    }
+
+    /// Whether `key` has a view (loaded or loading).
+    func has(_ key: String) -> Bool { places[key] != nil }
+
+    /// Drops `key`'s view (the kept Office page, when memory is wanted).
+    func drop(_ key: String) {
+        places[key]?.view.removeFromSuperview()
+        places[key] = nil
+    }
+
+    /// The web session's sign-in: nil before it, false while the first
+    /// place's exchange runs, true once its page has loaded. The views
+    /// share one cookie store, so that one exchange signs every view in;
+    /// a second would end the first one's session on Hearth and leave the
+    /// pages already loaded with a stale CSRF token (Talk's first open
+    /// then failed).
+    @ObservationIgnored private var signedIn: Bool?
+    /// Hearth's origin, from the first exchange's address.
+    @ObservationIgnored private var base: URL?
+
+    /// Starts `key` at Hearth's `path` if it has not started. The first
+    /// place posts the core's one-time web ticket to Hearth's exchange,
+    /// which signs the views in and lands on the page; the others wait
+    /// for that and load their page. Also used ahead of time for the main
+    /// places.
+    func open(_ key: String, path: String, core: any HearthProtocol) async throws {
+        let p = place(key)
+        guard !p.started else { return }
+        if signedIn != nil {
+            // Another place is signing in: its result, 20 s at most.
+            for _ in 0..<200 where signedIn == false { try? await Task.sleep(for: .milliseconds(100)) }
+            if signedIn == true, let base, let url = URL(string: path, relativeTo: base) {
+                guard !p.started else { return }
+                p.start(URLRequest(url: url))
+                return
+            }
+        }
+        signedIn = false
+        do {
+            let screen = try WebScreen(try await core.webTicket(next: path))
+            guard !p.started else { signedIn = nil; return }
+            base = URL(string: "/", relativeTo: screen.exchange)?.absoluteURL
+            p.finished = { [weak self] ok in self?.signedIn = ok ? true : nil }
+            p.start(screen.request)
+        } catch {
+            signedIn = nil
+            throw error
+        }
+    }
+
+    /// Shows Hearth's `path` in the place `key` (New note: Notes' new
+    /// page): loaded in its view when the place has started, else as its
+    /// first page.
+    func go(_ key: String, path: String, core: any HearthProtocol) async throws {
+        let p = place(key)
+        if p.started, let base, let url = URL(string: path, relativeTo: base) {
+            p.view.load(URLRequest(url: url))
+        } else {
+            try await open(key, path: path, core: core)
+        }
+    }
+
+    /// Signed out: every place and the web session go.
+    func forget() {
+        places = [:]
+        signedIn = nil
+        base = nil
+        WKWebsiteDataStore.default().removeData(ofTypes: WKWebsiteDataStore.allWebsiteDataTypes(), modifiedSince: .distantPast) {}
+    }
+}
+
+#if os(iOS)
+/// A place's kept view in the layout.
+struct WebPlaceView: UIViewRepresentable {
+    let place: WebPlace
+
+    func makeUIView(context: Context) -> WKWebView {
+        place.view.removeFromSuperview()
+        place.view.accessibilityIdentifier = "web.page"
+        return place.view
+    }
+
+    func updateUIView(_ view: WKWebView, context: Context) {}
+}
+#else
+struct WebPlaceView: NSViewRepresentable {
+    let place: WebPlace
+
+    func makeNSView(context: Context) -> WKWebView {
+        place.view.removeFromSuperview()
+        place.view.setAccessibilityIdentifier("web.page")
+        return place.view
+    }
+
+    func updateNSView(_ view: WKWebView, context: Context) {}
+}
+#endif
+
+/// A web place as a screen: the page under the navigation bar on the
+/// theme's ground, hidden until its first paint, a thin accent line
+/// while a page loads. The bar (title, back) is the stack's.
+struct WebScreenView: View {
+    let place: WebPlace
+    let title: String
+    /// The bar follows the page's own title (a file's page that can move
+    /// to another file by itself: the kept Office page, a web sheet);
+    /// `title` until the page names something.
+    var followsPage = false
+    @Environment(\.colours) private var colours
+
+    var body: some View {
+        ZStack(alignment: .top) {
+            Color(colours.page).ignoresSafeArea()
+            WebPlaceView(place: place)
+                .opacity(place.painted ? 1 : 0)
+                .ignoresSafeArea(edges: .bottom)
+            if place.loading {
+                ProgressView().progressViewStyle(.linear).tint(Color(colours.accent)).frame(height: 2)
+            }
+        }
+        // The page runs under the tab bar to the screen's foot; the safe
+        // area's foot (the tab bar and the home indicator, the keyboard
+        // left out) is what it must keep clear of.
+        .background {
+            GeometryReader { g in
+                Color.clear
+                    .onAppear { place.setBottomInset(g.safeAreaInsets.bottom) }
+                    .onChange(of: g.safeAreaInsets.bottom) { _, b in place.setBottomInset(b) }
+            }
+            .ignoresSafeArea(.keyboard)
+        }
+        .navigationTitle(followsPage ? PageTitle.shown(place.pageTitle) ?? title : title)
+        #if os(iOS)
+        .navigationBarTitleDisplayMode(.inline)
+        #endif
+        .toolbar {
+            // Back through the page's own history (a book opened from
+            // Library goes back to Library), as the edge swipe does.
+            if place.canGoBack {
+                ToolbarItem(placement: .navigation) {
+                    Button {
+                        place.view.goBack()
+                    } label: {
+                        Label { Text("Back") } icon: { Image(systemName: "chevron.backward") }
+                    }
+                    .accessibilityIdentifier("web.back")
+                }
+            }
+        }
+    }
+}
+
+/// An app's web place, started with its ticket when first shown.
+struct AppWebScreen: View {
+    let key: String
+    let path: String
+    let title: String
+    let places: WebPlaces
+    @Environment(AppModel.self) private var app
+    @State private var problem: String?
+
+    var body: some View {
+        let place = places.place(key)
+        Group {
+            if let problem {
+                ContentUnavailableView {
+                    Label { Text(problem) } icon: { HearthIcon(name: "ic_offline", size: 48) }
+                } actions: {
+                    Button("Retry") { self.problem = nil; Task { await start() } }
+                        .accessibilityIdentifier("web.retry")
+                }
+                .navigationTitle(title)
+            } else {
+                WebScreenView(place: place, title: title)
+            }
+        }
+        .task(id: key) { await start() }
+    }
+
+    private func start() async {
+        do {
+            try await places.open(key, path: path, core: app.core)
+        } catch {
+            problem = CoreErrors.message(error)
+        }
+    }
+}
+
+/// A Hearth page from a link (a public link, a web screen opened from
+/// outside), in a sheet with Done, in the app's frame as the places are.
+struct WebSheet: View {
+    let request: URLRequest
+    let title: String
+    let done: () -> Void
+    @State private var place: WebPlace
+
+    init(request: URLRequest, title: String, done: @escaping () -> Void) {
+        self.request = request
+        self.title = title
+        self.done = done
+        _place = State(initialValue: WebPlace(hearth: request.url.map { LinkRouter(origin: $0) }))
+    }
+
+    var body: some View {
+        NavigationStack {
+            WebScreenView(place: place, title: title, followsPage: true)
+                .toolbar {
+                    ToolbarItem(placement: .cancellationAction) {
+                        Button("Done", action: done)
+                            .accessibilityIdentifier("web.done")
+                    }
+                }
+        }
+        .onAppear { place.start(request) }
+        #if os(macOS)
+        .frame(minWidth: 640, minHeight: 480)
+        #endif
+    }
+}
+
+#if os(iOS)
+/// iOS's bar over the keyboard in a web page's fields (previous, next,
+/// Done): Hearth's pages have their own send and close, and the bar only
+/// took room above Talk's composer. The page's content view (WebKit's
+/// WKContentView, which answers inputAccessoryView) is given a subclass of
+/// its own class, made once, that answers nil; the view is otherwise
+/// untouched. A WebKit without that view keeps its bar.
+@MainActor
+enum FormBar {
+    static func hide(in webView: WKWebView) {
+        guard let content = webView.scrollView.subviews.first(where: { NSStringFromClass(type(of: $0)).hasPrefix("WKContent") }) else {
+            return
+        }
+        let base: AnyClass = type(of: content)
+        let name = "HearthNoFormBar_" + NSStringFromClass(base)
+        if let made = NSClassFromString(name) ?? makeClass(name, base: base) {
+            object_setClass(content, made)
+        }
+    }
+
+    private static func makeClass(_ name: String, base: AnyClass) -> AnyClass? {
+        guard let made = objc_allocateClassPair(base, name, 0),
+              let method = class_getInstanceMethod(UIResponder.self, #selector(getter: UIResponder.inputAccessoryView)) else {
+            return nil
+        }
+        let none: @convention(block) (AnyObject) -> UIView? = { _ in nil }
+        class_addMethod(made, #selector(getter: UIResponder.inputAccessoryView), imp_implementationWithBlock(none),
+                        method_getTypeEncoding(method))
+        objc_registerClassPair(made)
+        return made
+    }
+}
+#endif

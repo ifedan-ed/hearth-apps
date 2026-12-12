@@ -1,0 +1,109 @@
+package com.danvics.hearth.links
+
+import org.junit.Assert.assertEquals
+import org.junit.Assert.assertNull
+import org.junit.Test
+
+class LinkRouterTest {
+    private val r = LinkRouter("https://hearth.example")
+
+    @Test
+    fun filesLinksAsTheWebMakesThem() {
+        assertEquals(LinkRoute.Files("/"), r.route("https://hearth.example/files"))
+        assertEquals(LinkRoute.Files("/"), r.route("https://hearth.example/files/all"))
+        assertEquals(LinkRoute.Files("/"), r.route("https://hearth.example/files/all/"))
+        assertEquals(LinkRoute.Files("/Documents/Letters"), r.route("https://hearth.example/files/all/Documents/Letters"))
+        assertEquals(LinkRoute.Files("/Budget 2026.xlsx"), r.route("https://hearth.example/files/all/Budget%202026.xlsx"))
+        assertEquals(LinkRoute.Files("/a+b/Zoë"), r.route("https://hearth.example/files/all/a+b/Zo%C3%AB"))
+        assertEquals(LinkRoute.Files("/a%2Fb"), r.route("https://hearth.example/files/all/a%252Fb"))
+    }
+
+    /** A path that climbs, stays or carries a backslash, however encoded,
+     *  is no link of the app's: nothing later resolves it to another page. */
+    @Test
+    fun pathsThatClimbAreNotTheApps() {
+        for (p in listOf(
+            "/files/all/../x", "/calendar/../api/v1/admin", "/calendar/%2e%2e/admin", "/calendar/%2E%2E/admin",
+            "/calendar/./week", "/talk/..", "/files/library/..%5Cx", "/s/../admin", "/calendar/a%5C..%5Cb",
+        )) {
+            assertNull(p, r.route("https://hearth.example$p"))
+        }
+        // A name with dots in it is a name.
+        assertEquals(LinkRoute.Files("/a..b/..."), r.route("https://hearth.example/files/all/a..b/..."))
+    }
+
+    /** The web screen's path starts with one slash: "//host" would be
+     *  another site's address to whatever read it. */
+    @Test
+    fun aWebPathIsMadeAgainFromItsNames() {
+        assertEquals(LinkRoute.Web("/calendar/evil.example"), r.route("https://hearth.example//calendar//evil.example/"))
+        assertEquals(LinkRoute.Talk("/talk/r/42?m=7"), r.route("https://hearth.example/talk//r/42?m=7"))
+    }
+
+    @Test
+    fun otherFilesViewsOpenTheRoot() {
+        assertEquals(LinkRoute.Files("/"), r.route("https://hearth.example/files/recent"))
+        assertEquals(LinkRoute.Files("/"), r.route("https://hearth.example/files/favourites?x=1"))
+    }
+
+    @Test
+    fun shareLinksKeepTheWholeLink() {
+        val link = "https://hearth.example/s/AbC123/sub?download=1"
+        assertEquals(LinkRoute.Share(link), r.route(link))
+        assertNull(r.route("https://hearth.example/s/"))
+    }
+
+    @Test
+    fun theLibraryAndTheReaderAreNative() {
+        assertEquals(LinkRoute.Library, r.route("https://hearth.example/files/library"))
+        assertEquals(LinkRoute.Library, r.route("https://hearth.example/files/library/b/12"))
+        assertEquals(LinkRoute.Library, r.route("https://hearth.example/reader"))
+        // A book or PDF in the web's reader: the native reader.
+        assertEquals(LinkRoute.Book(12), r.route("https://hearth.example/reader/12"))
+        assertEquals(LinkRoute.Book(12), r.route("https://hearth.example/reader/12?at=3"))
+        assertEquals(LinkRoute.Library, r.route("https://hearth.example/reader/x"))
+        // Another host's reader is not this Hearth's.
+        assertEquals(null, r.route("https://elsewhere.example/reader/12"))
+    }
+
+    @Test
+    fun areasNotNativeYetGoToTheirWebScreens() {
+        // Talk is Hearth Talk's (an app of its own): handed to it, never a web screen here.
+        assertEquals(LinkRoute.Talk("/talk/r/42?m=7"), r.route("https://hearth.example/talk/r/42?m=7"))
+        // Mail is the phone's own app: its links stay the browser's.
+        assertNull(r.route("https://hearth.example/mail?open=3%3AM1a"))
+        assertEquals(LinkRoute.Web("/calendar/week/2026-11-28"), r.route("https://hearth.example/calendar/week/2026-11-28"))
+    }
+
+    @Test
+    fun signInLinksWhole() {
+        val link = "https://hearth.example/app/signin/code#a=ada%40example.org&c=123456&s=xyz"
+        assertEquals(LinkRoute.SignIn(link), r.route(link))
+        assertNull(r.route("https://hearth.example/app/other"))
+    }
+
+    @Test
+    fun browserOnlyPagesStayInTheBrowser() {
+        for (p in listOf("/signin/x", "/connect/g_1", "/login", "/api/v1/auth/me", "/")) {
+            assertNull(p, r.route("https://hearth.example$p"))
+        }
+    }
+
+    @Test
+    fun onlyThisHearth() {
+        assertNull(r.route("https://other.example/files/all/Docs"))
+        assertNull(r.route("http://hearth.example/files"))
+        assertNull(r.route("https://hearth.example:8443/files"))
+        assertEquals(LinkRoute.Files("/"), r.route("https://HEARTH.example:443/files"))
+        assertNull(r.route("https://hearth.example/notes/1"))
+        assertNull(r.route("not a link"))
+        assertNull(r.route("mailto:someone@hearth.example"))
+    }
+
+    @Test
+    fun theStandInsAddress() {
+        val t = LinkRouter("http://127.0.0.1:18990")
+        assertEquals(LinkRoute.Files("/Documents"), t.route("http://127.0.0.1:18990/files/all/Documents"))
+        assertNull(t.route("http://127.0.0.1:18991/files/all/Documents"))
+    }
+}

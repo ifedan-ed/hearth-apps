@@ -14,6 +14,10 @@ documents:
   shown as the phone's own calls, group calls, breakout rooms and the
   call's whiteboard; meetings by their link.
 
+Self-hosters: full documentation at https://docs.hearthsuite.cloud
+
+<img src="fastlane/play/hearth/en-US/images/phoneScreenshots/2-files.png" alt="Files in the Android app: folders, a file and the New button" width="280">
+
 Every app links one shared Rust library, hearth-core, which does
 everything that is not drawing: signing in, every call to Hearth, the
 offline database, sync and transfers, end-to-end encryption, and reading
@@ -34,8 +38,10 @@ and changing PDFs.
 
 The apps sign in to any Hearth server by its address.
 [SELF-HOSTING.md](SELF-HOSTING.md) says how to build them with your own
-identifiers, push keys and server address. [DEVELOPING.md](DEVELOPING.md)
-describes the core, each app, the tests and the release lanes in detail.
+identifiers, push keys and server address. The developer documentation
+is in docs/: [development](docs/development.md) (the layout, the core's
+crates, building and testing), [the Android apps](docs/android.md),
+[the Apple apps](docs/apple.md) and [release builds](docs/release.md).
 
 ## Building and testing
 

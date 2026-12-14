@@ -161,7 +161,10 @@ Copilot (native, over hearth-core-copilot; when the account has it):
   pages (working, in a web view with no network and no session; Open and
   Download), files, presentations, reports and infographics (Show in
   Files). Proposals with Confirm and Decline. Hearth's own words when a
-  model fails.
+  model fails. While an answer is written the chat follows it only
+  while the person is at its end (within 40 dp, the web's rule): any
+  move up stops it, and Jump to latest or coming back to the end starts
+  it again; what grows above or below never moves what is read.
 - One chat on several devices: questions and answers asked on the web or
   another device show in the open chat as they happen, and a question
   from a device that was behind goes after the newest answer instead of
@@ -365,7 +368,9 @@ build fails. All three are required, with no default. The lane:
                                    200 ms, a page turn 16 ms; HN_ONLY=copilot:
                                    the Copilot's flow alone, and its budgets;
                                    HN_ONLY=tasks: Tasks' flow and its budgets,
-                                   the same way)
+                                   the same way; HN_EMU_DNS=a,b: the
+                                   emulator's DNS servers, for a host whose
+                                   own resolver the emulator cannot use)
     ci/lanes/android.sh release    the release APK (arm64-v8a, R8), unsigned, and
                                    the check of its permissions
     ci/lanes/android.sh play       both apps' Google Play AABs, unsigned, and the

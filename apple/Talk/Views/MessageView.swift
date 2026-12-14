@@ -37,6 +37,10 @@ struct MessageView: View {
     let openMedia: (ChatMessage) -> Void
     /// An emoji given (or taken back) on this message: a poll's vote.
     let react: (String) -> Void
+    /// Transcribe, where this device recognises speech on the device.
+    var transcribe: (() -> Void)? = nil
+    /// The chat the message is in (a voice note plays in its queue).
+    var chat: ChatModel? = nil
     @Environment(TalkAppModel.self) private var app
     @Environment(\.colours) private var colours
     @Environment(\.colorScheme) private var scheme
@@ -115,7 +119,16 @@ struct MessageView: View {
             sticker
         case .voice(_, let duration, let waveform):
             bubble(padding: EdgeInsets(top: 7, leading: 7, bottom: 7, trailing: 12)) {
-                VoiceNote(roomId: roomId, key: message.key, duration: duration, waveform: waveform, own: own) { meta }
+                VoiceNote(roomId: roomId, key: message.key, duration: duration, waveform: waveform, own: own,
+                          transcribe: transcribe, transcribing: item.transcribing, message: message, chat: chat) { meta }
+                if let heard = item.transcript {
+                    Rectangle().fill(own ? TalkTheme.ownMeta.opacity(0.4) : TalkTheme.line).frame(height: 0.5).fillsColumn()
+                    Text(heard.isEmpty ? "No words heard" : heard)
+                        .font(.body)
+                        .italic(heard.isEmpty)
+                        .fixedSize(horizontal: false, vertical: true)
+                        .accessibilityIdentifier("transcript.\(message.key)")
+                }
             }
         case .notice(let text):
             Text(text)
@@ -136,7 +149,12 @@ struct MessageView: View {
                 CallLine(video: video, own: own) { meta }
             }
         case .text:
-            bubble { words(item.blocks, italic: message.refused) }
+            bubble {
+                words(item.blocks, italic: message.refused)
+                if let card = message.preview {
+                    LinkCardView(card: card, roomId: roomId, key: message.key, own: own).fillsColumn()
+                }
+            }
         default:
             bubble { words(Self.plain(message.summary)) }
         }
@@ -158,6 +176,13 @@ struct MessageView: View {
                     .foregroundStyle(TalkTheme.tone(Initials.tone(id: message.senderId)).1)
                     .lineLimit(1)
                     .accessibilityIdentifier("sender.\(message.key)")
+            }
+            if let from = message.forwardedFrom {
+                (Text("Forwarded from ") + Text(from).fontWeight(.semibold))
+                    .font(.subheadline)
+                    .foregroundStyle(own ? TalkTheme.ownMark(accent, scheme) : accent)
+                    .lineLimit(1)
+                    .accessibilityIdentifier("forwarded.\(message.key)")
             }
             if let quote = message.replyTo {
                 QuoteView(quote: quote, quoted: quoted, roomId: roomId, own: own).fillsColumn()
@@ -232,7 +257,7 @@ struct MessageView: View {
         .buttonStyle(.plain)
         .accessibilityElement(children: .ignore)
         .accessibilityAddTraits(.isButton)
-        .accessibilityLabel("Sticker")
+        .accessibilityLabel(message.body.kind == .gif ? "GIF" : "Sticker")
         .accessibilityIdentifier("sticker.\(message.key)")
     }
 }
@@ -462,40 +487,139 @@ struct VoiceNote<Meta: View>: View {
     let duration: Int64
     let waveform: [UInt8]
     let own: Bool
+    /// Transcribe (on this device), where it is offered.
+    let transcribe: (() -> Void)?
+    let transcribing: Bool
+    /// The voice note's message and its chat (the queue follows on from it).
+    let message: ChatMessage
+    let chat: ChatModel?
     @ViewBuilder let meta: () -> Meta
     @Environment(TalkAppModel.self) private var app
     @Environment(\.colours) private var colours
     @Environment(\.colorScheme) private var scheme
-    @State private var player = VoicePlayer()
+    @Environment(\.voicePlayer) private var shared
+    @State private var standalone = VoicePlayer()
+    /// The chat's player; a note drawn outside a chat (a thread) its own.
+    private var player: VoicePlayer { shared ?? standalone }
+    private var mine: Bool { player.key == key }
 
     var body: some View {
-        HStack(spacing: 10) {
-            Button { Task { await toggle() } } label: {
-                HearthIcon(name: player.playing ? "ic_pause" : "ic_play", size: 18)
-                    .foregroundStyle(.white)
-                    .frame(width: 36, height: 36)
-                    .background(Color(colours.accent), in: Circle())
+        // One line where it fits. Where it does not (a Transcribe button and
+        // the larger text sizes), the length, the marks and the time take a
+        // line of their own under the waveform, never past the bubble's
+        // edge: a row wider than the bubble drew its time outside it.
+        ViewThatFits(in: .horizontal) {
+            HStack(spacing: 10) {
+                playing
+                details
             }
-            .buttonStyle(.plain)
-            .accessibilityLabel(player.playing ? "Pause" : "Play")
-            .accessibilityIdentifier("voice.play")
-            // Every second bar of Hearth's 48: 24 are drawn.
-            Waveform(bars: stride(from: 0, to: waveform.count, by: 2).map { waveform[$0] }, progress: player.progress,
-                     played: own ? TalkTheme.ownMark(Color(colours.accent), scheme) : Color(colours.accent),
-                     rest: own ? TalkTheme.waveOwn : TalkTheme.waveOther)
-                .frame(minWidth: 80, maxWidth: 150)
-                .frame(height: 26)
-            Text(Durations.clock(ms: duration)).font(.footnote.monospacedDigit())
-                .lineLimit(1)
-                .fixedSize()
-                .foregroundStyle(own ? TalkTheme.ownMeta : TalkTheme.otherMeta)
-            meta().padding(.leading, 4)
+            VStack(alignment: .leading, spacing: 6) {
+                HStack(spacing: 10) { playing }
+                HStack(spacing: 10) { details }
+            }
         }
     }
 
+    /// Play or pause, and the waveform filling as it plays.
+    @ViewBuilder private var playing: some View {
+        Button { Task { await toggle() } } label: {
+            HearthIcon(name: mine && player.playing ? "ic_pause" : "ic_play", size: 18)
+                .foregroundStyle(.white)
+                .frame(width: 36, height: 36)
+                .background(Color(colours.accent), in: Circle())
+        }
+        .buttonStyle(.plain)
+        .accessibilityLabel(mine && player.playing ? "Pause" : "Play")
+        .accessibilityIdentifier("voice.play")
+        // Every second bar of Hearth's 48: 24 are drawn.
+        Waveform(bars: stride(from: 0, to: waveform.count, by: 2).map { waveform[$0] }, progress: mine ? player.progress : 0,
+                 played: own ? TalkTheme.ownMark(Color(colours.accent), scheme) : Color(colours.accent),
+                 rest: own ? TalkTheme.waveOwn : TalkTheme.waveOther)
+            .frame(minWidth: 80, maxWidth: 150)
+            .frame(height: 26)
+    }
+
+    /// The length, the unplayed dot, Transcribe, and the time and ticks.
+    @ViewBuilder private var details: some View {
+        Text(Durations.clock(ms: duration)).font(.footnote.monospacedDigit())
+            .lineLimit(1)
+            .fixedSize()
+            .foregroundStyle(own ? TalkTheme.ownMeta : TalkTheme.otherMeta)
+        // Not played yet on this device: the accent's dot.
+        if let chat, !chat.played(message) {
+            Circle().fill(Color(colours.accent)).frame(width: 7, height: 7)
+                .accessibilityLabel("Not played")
+                .accessibilityIdentifier("voice.unplayed.\(key)")
+        }
+        if transcribing {
+            ProgressView().controlSize(.small).accessibilityIdentifier("voice.transcribing")
+        } else if let transcribe {
+            Button(action: transcribe) {
+                HearthIcon(name: "ic_text_words", size: 18)
+                    .frame(width: 30, height: 30)
+                    .background((own ? Color.white : Color(colours.accent)).opacity(0.16), in: RoundedRectangle(cornerRadius: 8))
+            }
+            .buttonStyle(.plain)
+            .foregroundStyle(own ? .white : Color(colours.accent))
+            .accessibilityLabel("Transcribe")
+            .accessibilityIdentifier("voice.transcribe")
+        }
+        meta().padding(.leading, 4)
+    }
+
     private func toggle() async {
-        if player.playing { player.pause(); return }
-        guard let url = try? await app.talk?.attachment(roomId: roomId, key: key) else { return }
-        player.play(url)
+        guard let chat else { return }
+        await player.toggle(message, in: chat, app: app)
+    }
+}
+
+/// A link's card inside its bubble (the Telegram-style look): a bar in
+/// the accent, the site's name, the title, the description and the
+/// page's picture, as the sender's device read them. A tap opens the
+/// link the chat's way.
+struct LinkCardView: View {
+    let card: LinkCard
+    let roomId: Int64
+    let key: String
+    let own: Bool
+    @Environment(TalkAppModel.self) private var app
+    @Environment(\.colours) private var colours
+    @Environment(\.openURL) private var openURL
+    @State private var picture: URL?
+
+    var body: some View {
+        Button { if let u = URL(string: card.url) { openURL(u) } } label: {
+            HStack(spacing: 0) {
+                Rectangle().fill(own ? Color.white : Color(colours.accent)).frame(width: 3)
+                VStack(alignment: .leading, spacing: 2) {
+                    if !card.site.isEmpty {
+                        Text(card.site).font(.subheadline.weight(.semibold)).foregroundStyle(own ? .white : Color(colours.accent))
+                    }
+                    if !card.title.isEmpty { Text(card.title).font(.subheadline.weight(.semibold)).lineLimit(2) }
+                    if !card.text.isEmpty { Text(card.text).font(.subheadline).lineLimit(3) }
+                    if card.hasPicture {
+                        Group {
+                            if let picture { FileImage(url: picture, fill: true) } else { Color.secondary.opacity(0.12) }
+                        }
+                        .frame(height: 130)
+                        .frame(maxWidth: .infinity)
+                        .clipShape(RoundedRectangle(cornerRadius: 8, style: .continuous))
+                        .padding(.top, 4)
+                    }
+                }
+                .multilineTextAlignment(.leading)
+                .padding(8)
+                Spacer(minLength: 0)
+            }
+            .background(own ? TalkTheme.quoteOwn : Color(colours.accent).opacity(0.08))
+            .clipShape(RoundedRectangle(cornerRadius: 8, style: .continuous))
+        }
+        .buttonStyle(.plain)
+        .accessibilityElement(children: .combine)
+        .accessibilityIdentifier("linkcard.\(key)")
+        .task(id: key) {
+            guard card.hasPicture else { return }
+            picture = try? await app.talk?.previewPicture(roomId: roomId, key: key)
+        }
     }
 }

@@ -15,9 +15,13 @@
 // offset for every estimated row above as it learnt its height, recursed
 // until it gave up and crashed the app (on opening a chat of 50 rows, and
 // scrolling back through one). A row is measured once, when it comes, at
-// the column's width, and again only when its message, the width or what
+// the column's width, and again only when its item, the width or what
 // rows are drawn with changes: the layout always knows every height, so
-// nothing moves on its own and an older page is put above exactly.
+// nothing moves on its own and an older page is put above exactly. So
+// whatever changes a row's height belongs in its item, never read by the
+// row from the chat beside it: a cell drawn taller than its measure spills
+// over its neighbours (a voice note's words, read beside the item, came
+// after the measuring and drew over the lines around it, Talk 13).
 //
 // What the column itself does, and nothing else does:
 // - it stays at its foot while its foot is in view: when a message
@@ -51,6 +55,9 @@ struct MessageColumn<Row: View, Epoch: Equatable>: UIViewRepresentable {
     /// More messages before the first may be on Hearth.
     let hasOlder: Bool
     let loadOlder: () -> Void
+    /// A line to keep in view (the voice note playing): scrolled to when
+    /// it changes and is not fully shown.
+    var reveal: String? = nil
     /// A row, with everything it reads from the environment given to it
     /// (a cell's content does not inherit the chat's environment).
     @ViewBuilder let row: (ChatItem) -> Row
@@ -90,6 +97,7 @@ struct MessageColumn<Row: View, Epoch: Equatable>: UIViewRepresentable {
             if animated { UIView.animate(withDuration: 0.25) { view.layoutIfNeeded() } }
         }
         coordinator.show(items, epoch: epoch)
+        coordinator.reveal(reveal)
     }
 
     @MainActor
@@ -115,6 +123,20 @@ struct MessageColumn<Row: View, Epoch: Equatable>: UIViewRepresentable {
         /// asked for: one asking per page, and again after a new drag.
         private var askedAt = -1
         private static var cell: String { "row" }
+
+        /// The line last asked to be kept in view.
+        private var revealed: String?
+
+        /// Scrolls `id`'s line into view when it is newly asked for and not
+        /// fully on screen.
+        func reveal(_ id: String?) {
+            guard id != revealed else { return }
+            revealed = id
+            guard let id, let view, let at = order.firstIndex(of: id) else { return }
+            let path = IndexPath(item: at, section: 0)
+            if let cell = view.cellForItem(at: path), view.bounds.inset(by: view.contentInset).contains(cell.frame) { return }
+            view.scrollToItem(at: path, at: .centeredVertically, animated: true)
+        }
 
         func attach(_ view: ColumnView) {
             self.view = view
@@ -341,6 +363,12 @@ final class ColumnCell: UICollectionViewCell {
         insetsLayoutMarginsFromSafeArea = false
         contentView.insetsLayoutMarginsFromSafeArea = false
     }
+
+    /// No safe area inside a cell: the column gives the bars their room
+    /// itself (ColumnView.room). A cell passing the home indicator's strip
+    /// had its row centred in what the strip left of it, drawn up to half
+    /// the strip higher than its place, over the line above.
+    override var safeAreaInsets: UIEdgeInsets { .zero }
 
     @available(*, unavailable)
     required init?(coder: NSCoder) { fatalError("not from a storyboard") }

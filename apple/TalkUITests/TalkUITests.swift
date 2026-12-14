@@ -66,6 +66,9 @@ final class TalkUITests: XCTestCase {
 
     /// A chat: the column, sending, a reply by swipe, the long press's menu,
     /// a sticker full screen (a tap closes it), the attach sheet.
+    // Known problem (iPad, run 49051639321, dark default only): a UI query
+    // timed out (line of the failure: the simulator's tree too slow to
+    // read); the other modes passed. docs/todo.md.
     func testChat() throws {
         openAda()
         shot("chat", "01-chat")
@@ -232,6 +235,9 @@ final class TalkUITests: XCTestCase {
     /// the screen; scrolled to its top, the first message is below the
     /// title; a link held offers Open, Copy and Share; tapped, it opens
     /// in the browser inside Talk.
+    // Known problem (iPad, run 49051639321, light default only): "a tapped
+    // link opens the in-app browser" failed once; the other modes passed.
+    // docs/todo.md.
     func testLinks() throws {
         launch(reset: true)
         wait("signin.login")
@@ -331,6 +337,8 @@ final class TalkUITests: XCTestCase {
     /// written there counts under it), starts selecting; one's own
     /// message held offers Edit; a chat held in the list offers Pin, Mute
     /// and Read.
+    // Known problem (iPad, run 49134322062, light xxxl only): "pinned.Ada
+    // did not appear" once; the other seven runs passed. docs/todo.md.
     func testHoldAndSwipe() throws {
         openAda()
         lowerKeyboard()
@@ -478,6 +486,10 @@ final class TalkUITests: XCTestCase {
     /// the largest text size the chat froze here, its main thread busy for
     /// good placing the messages again and again (Expo d15e1d79, 8e6fc7d3;
     /// testChat in e65cd1fc and 99f0ae8e).
+    // Known problem (iPad, Talk 13's run 49051639321, light default, light
+    // and dark xxxl): "the keyboard is lowered" fails while the failure's
+    // screenshot shows no keyboard; keyboardShown() seems to count the
+    // iPad's keyboard bar left by the composer's text view. docs/todo.md.
     func testReplyAndCancel() throws {
         openAda()
         for round in 1...3 {
@@ -502,6 +514,254 @@ final class TalkUITests: XCTestCase {
         tap("call.mute")
         Thread.sleep(forTimeInterval: 1.2)
         shot("call", "01-video")
+        tap("call.end")
+        XCTAssertTrue(element("call.end").waitForNonExistence(timeout: 5), "the call screen closes")
+    }
+
+    /// The composer's picker: the sticker button opens the sheet (packs,
+    /// a moving sticker, the search by a word), a sticker sent; GIFs, one
+    /// sent and drawn large with its GIF mark; xkcd by number, one sent;
+    /// `/xkcd` typed opens the comics.
+    func testPicker() throws {
+        openAda()
+        press("composer.stickers")
+        wait("picker.sheet")
+        wait("picker.sticker.t302")
+        Thread.sleep(forTimeInterval: 0.8)
+        shot("picker", "01-stickers")
+        type("picker.search", "heart")
+        wait("picker.found")
+        shot("picker", "02-search")
+        tap("picker.sticker.t303")
+        XCTAssertTrue(element("picker.sheet").waitForNonExistence(timeout: 10), "a sticker sent closes the sheet")
+        Thread.sleep(forTimeInterval: 1)
+        shot("picker", "03-sticker-sent")
+        press("composer.stickers")
+        wait("picker.sheet")
+        app.buttons["GIFs"].firstMatch.tap()
+        wait("picker.gif.sample-ball")
+        Thread.sleep(forTimeInterval: 0.8)
+        shot("picker", "04-gifs")
+        tap("picker.gif.sample-ball")
+        XCTAssertTrue(element("picker.sheet").waitForNonExistence(timeout: 10), "a GIF sent closes the sheet")
+        Thread.sleep(forTimeInterval: 1.2)
+        shot("picker", "05-gif-sent")
+        compose("/xkcd 2")
+        press("composer.send")
+        wait("picker.comic.2")
+        shot("picker", "06-xkcd")
+        tap("picker.comic.2")
+        XCTAssertTrue(element("picker.sheet").waitForNonExistence(timeout: 10), "a comic sent closes the sheet")
+    }
+
+    /// Format in the edit menu over selected words puts Markdown round
+    /// them; a link typed gets its preview over the field, sent as a card.
+    // Known problem (iPad, run 49091420835, light default and xxxl): its last
+    // step, lowerKeyboard, fails "the keyboard is lowered" as in
+    // testReplyAndCancel; Format, Bold and the card passed. docs/todo.md.
+    func testFormatAndPreview() throws {
+        openAda()
+        compose("hello")
+        let field = element("composer.field")
+        // On the word itself (the field's middle is empty space past it,
+        // where a double tap selects nothing and Format is not offered).
+        field.coordinate(withNormalizedOffset: CGVector(dx: 0, dy: 0.5)).withOffset(CGVector(dx: 24, dy: 0)).doubleTap()
+        let format = app.descendants(matching: .any).matching(NSPredicate(format: "label == 'Format'")).firstMatch
+        // The menu's later pages: Format comes after the system's items.
+        for _ in 0..<4 where !format.waitForExistence(timeout: 2) {
+            let more = app.descendants(matching: .any).matching(NSPredicate(format: "label IN {'Forward', 'Show more items', 'More'}")).firstMatch
+            guard more.exists else { break }
+            more.tap()
+        }
+        if !format.exists { shot("failed", "format") }
+        XCTAssertTrue(format.waitForExistence(timeout: 5), "Format in the edit menu")
+        shot("format", "01-menu")
+        format.tap()
+        let bold = app.descendants(matching: .any).matching(NSPredicate(format: "label == 'Bold'")).firstMatch
+        XCTAssertTrue(bold.waitForExistence(timeout: 5), "Bold under Format")
+        bold.tap()
+        XCTAssertEqual(field.value as? String, "**hello**")
+        shot("format", "02-bold")
+        field.typeText(" https://en.wikipedia.org/wiki/Kinder_Scout")
+        wait("composer.preview.close")
+        shot("format", "03-preview")
+        press("composer.send")
+        let card = app.descendants(matching: .any).matching(NSPredicate(format: "identifier BEGINSWITH 'linkcard.local'")).firstMatch
+        XCTAssertTrue(card.waitForExistence(timeout: 10), "the card sent with the words")
+        lowerKeyboard()
+        Thread.sleep(forTimeInterval: 1)
+        shot("format", "04-card")
+    }
+
+    /// A voice note held and slid up locks: the locked panel with its
+    /// clock and Discard, pause and Send; Discard throws it away. A voice
+    /// note's Transcribe shows its words under the bubble (the samples'
+    /// recogniser), and the setting is in Settings.
+    func testVoiceLockAndTranscribe() throws {
+        openAda()
+        let mic = element("composer.mic")
+        XCTAssertTrue(mic.waitForExistence(timeout: 10))
+        let start = mic.coordinate(withNormalizedOffset: CGVector(dx: 0.5, dy: 0.5))
+        start.press(forDuration: 0.8, thenDragTo: start.withOffset(CGVector(dx: 0, dy: -160)), withVelocity: .slow, thenHoldForDuration: 0.6)
+        wait("composer.locked")
+        Thread.sleep(forTimeInterval: 1)
+        shot("voice", "01-locked")
+        tap("composer.pause")
+        tap("composer.discard")
+        XCTAssertTrue(element("composer.locked").waitForNonExistence(timeout: 5), "Discard closes the panel")
+        let transcribe = element("voice.transcribe")
+        reveal(transcribe, down: true)
+        XCTAssertTrue(transcribe.waitForExistence(timeout: 10), "Transcribe on the voice note")
+        inView(transcribe).tap()
+        let words = app.descendants(matching: .any).matching(NSPredicate(format: "identifier BEGINSWITH 'transcript.'")).firstMatch
+        XCTAssertTrue(words.waitForExistence(timeout: 10), "the words under the bubble")
+        shot("voice", "02-transcript")
+    }
+
+    /// Voice notes back to back play one after another (Grace's two): the
+    /// first played, the second follows by itself; each loses its unplayed
+    /// dot as it starts.
+    func testVoiceRun() throws {
+        launch(reset: true)
+        wait("signin.login")
+        type("signin.login", "demo")
+        type("signin.password", "demo")
+        tap("signin.submit")
+        tap("chat.Grace Bello")
+        wait("voice.unplayed.c9a")
+        XCTAssertTrue(element("voice.unplayed.c9").exists, "both unplayed")
+        shot("voice", "03-run-unplayed")
+        let first = element("message.c9a").buttons["voice.play"]
+        XCTAssertTrue(first.waitForExistence(timeout: 10))
+        first.tap()
+        XCTAssertTrue(element("voice.unplayed.c9a").waitForNonExistence(timeout: 5), "the first marked played")
+        XCTAssertTrue(element("voice.unplayed.c9").waitForNonExistence(timeout: 15), "the second played on by itself")
+        shot("voice", "04-run-played")
+    }
+
+    /// The chat's lines never draw over one another (a call over three
+    /// voice notes, a day's pill over their foot, two calls on each other,
+    /// as Talk 13 drew Maintainer's chat): Tunde's chat holds a call, three
+    /// voice notes back to back (the last with no words heard), a day's
+    /// pill and two calls. Two notes are transcribed while shown, so their
+    /// words come after their lines were measured; the lines' frames stay
+    /// apart, and at the chat's foot the newest stands clear of the
+    /// composer.
+    func testLinesNeverOverlap() throws {
+        launch(reset: true)
+        wait("signin.login")
+        type("signin.login", "demo")
+        type("signin.password", "demo")
+        tap("signin.submit")
+        wait("pinned.Ada")
+        let row = element("chat.Tunde Bakare")
+        reveal(row, in: app)
+        row.tap()
+        wait("composer.field")
+        assertLinesApart()
+        shot("lines", "01-opened")
+        reveal(element("message.t4"), down: true)
+        XCTAssertTrue(element("transcript.t4").exists, "no words heard, kept from before")
+        assertLinesApart()
+        for key in ["t3", "t2"] {
+            let note = element("message.\(key)")
+            reveal(note, down: true)
+            let transcribe = note.buttons["voice.transcribe"]
+            XCTAssertTrue(transcribe.waitForExistence(timeout: 10), "Transcribe on \(key)")
+            inView(transcribe).tap()
+            wait("transcript.\(key)")
+            _ = settledFrame(note)
+            assertLinesApart()
+        }
+        // Each note's words stand inside its own bubble, and no words heard
+        // is the last note's alone.
+        for key in ["t2", "t3"] {
+            let words = element("transcript.\(key)")
+            reveal(words, down: true)
+            XCTAssertTrue(element("message.\(key)").frame.contains(words.frame), "\(key)'s words are in its own bubble")
+            XCTAssertFalse(words.label.contains("No words heard"), "\(key) has words")
+        }
+        reveal(element("transcript.t4"), down: false)
+        XCTAssertTrue(element("message.t4").frame.contains(element("transcript.t4").frame), "t4's line is in its own bubble")
+        XCTAssertEqual(element("transcript.t4").label, "No words heard")
+        reveal(element("message.t1"), down: true)
+        assertLinesApart()
+        shot("lines", "02-words")
+        // Back to the foot: the newest line above the composer.
+        let column = app.collectionViews["chat.column"]
+        for _ in 0..<4 { column.swipeUp() }
+        let newest = element("message.c25")
+        let foot = settledFrame(newest)
+        assertLinesApart()
+        shot("lines", "03-foot")
+        XCTAssertLessThanOrEqual(foot.maxY, element("composer.attach").frame.minY, "the newest line stands above the composer")
+    }
+
+    /// The chat's lines on the screen (its messages and days' pills) stand
+    /// apart: no two frames share more than half a point (rounding). The
+    /// frames are read once they hold still (the same in two snapshots in
+    /// a row): a line spilling over its neighbours stays, while a column
+    /// still settling after a scroll or its first layout reads lines in
+    /// passing places.
+    private func assertLinesApart(file: StaticString = #filePath, line: UInt = #line) {
+        var lines: [(id: String, frame: CGRect)] = []
+        var previous: [String] = []
+        _ = eventually(timeout: 5) {
+            lines = chatLines()
+            let read = lines.map { "\($0.id) \($0.frame)" }
+            defer { previous = read }
+            return read == previous
+        }
+        XCTAssertFalse(lines.isEmpty, "the chat's lines are on the screen", file: file, line: line)
+        // Every line's frame in the log, for a failure's story.
+        print("lines:", lines.map { "\($0.id) y \(Int($0.frame.minY))-\(Int($0.frame.maxY))" }.joined(separator: ", "))
+        for (i, a) in lines.enumerated() {
+            for b in lines[(i + 1)...] {
+                let shared = a.frame.intersection(b.frame)
+                if !shared.isNull && shared.height > 0.5 && shared.width > 0.5 {
+                    shot("failed", "overlap")
+                    // The two in the clear band, to be seen (they may have
+                    // been under the bars).
+                    _ = inView(element(a.id))
+                    shot("failed", "overlap-shown")
+                    XCTFail("\(a.id) \(a.frame) and \(b.id) \(b.frame) overlap", file: file, line: line)
+                }
+            }
+        }
+    }
+
+    /// The chat's messages and days' pills in one snapshot of the app.
+    private func chatLines() -> [(id: String, frame: CGRect)] {
+        guard let root = try? app.snapshot() else { return [] }
+        var lines: [(id: String, frame: CGRect)] = []
+        func walk(_ s: any XCUIElementSnapshot) {
+            if s.identifier.hasPrefix("message.") || s.identifier == "day" {
+                lines.append((s.identifier, s.frame))
+            } else {
+                s.children.forEach(walk)
+            }
+        }
+        walk(root)
+        return lines
+    }
+
+    /// A call started here rings until the other side answers: Calling,
+    /// the ringback playing; once answered, the clock and no tone.
+    func testRingback() throws {
+        launch(reset: true, answerAfter: 5)
+        wait("signin.login")
+        type("signin.login", "demo")
+        type("signin.password", "demo")
+        tap("signin.submit")
+        tap("pinned.Ada")
+        wait("composer.field")
+        tap("chat.call")
+        wait("call.end")
+        let ring = element("test.ringback")
+        XCTAssertTrue(ring.waitForExistence(timeout: 10))
+        XCTAssertTrue(eventually(timeout: 4) { ring.label == "playing" }, "the ringback while it rings: \(ring.label)")
+        shot("call", "05-calling")
+        XCTAssertTrue(eventually(timeout: 15) { ring.label == "stopped" }, "answered: the ringback stops")
         tap("call.end")
         XCTAssertTrue(element("call.end").waitForNonExistence(timeout: 5), "the call screen closes")
     }
@@ -901,11 +1161,12 @@ final class TalkUITests: XCTestCase {
 
     /// Starts the app on the stand-in; `samples`: the mockups' chats
     /// instead of the core's Talk.
-    private func launch(reset: Bool, samples: Bool = true, breakout: Int = 0) {
+    private func launch(reset: Bool, samples: Bool = true, breakout: Int = 0, answerAfter: Int = 0) {
         app = XCUIApplication()
         app.launchEnvironment["HEARTH_TEST_ORIGIN"] = env["HN_STANDIN_ORIGIN"]
         if samples { app.launchEnvironment["HEARTH_TEST_TALK"] = "samples" }
         if breakout > 0 { app.launchEnvironment["HEARTH_TEST_BREAKOUT"] = String(breakout) }
+        if answerAfter > 0 { app.launchEnvironment["HEARTH_TEST_ANSWER_AFTER"] = String(answerAfter) }
         if reset { app.launchEnvironment["HEARTH_TEST_RESET"] = "1" }
         if env["HN_TEXT"] == "xxxl" {
             app.launchArguments += ["-UIPreferredContentSizeCategoryName", "UICTContentSizeCategoryAccessibilityXXXL"]

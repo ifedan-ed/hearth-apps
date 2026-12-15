@@ -55,7 +55,9 @@ workflows in `.github/workflows` run the lanes of `ci/lanes` on GitHub's runners
 
 ## Licence
 
-MIT (LICENSE). Third-party libraries keep their own licences (NOTICE):
+GNU Affero General Public License, version 3 or later (LICENSE); copies
+taken before 15 December 2026 stay MIT. Third-party libraries keep their
+own licences (NOTICE):
 the PDF engine (MIT OR Apache-2.0), Readium (BSD-3-Clause), LiveKit's
 SDKs (Apache-2.0), UniFFI (MPL-2.0) and the crates and packages in the
 lock files.

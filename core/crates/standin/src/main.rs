@@ -87,7 +87,8 @@
 //!     answer streamed as Hearth streams one (steps, a failed one, a
 //!     source, a page, Markdown with a citation), stop, Show steps, models,
 //!     attachments and a page's HTML; `POST /standin/copilot`
-//!     `{"delay_ms": N}` slows the stream;
+//!     `{"delay_ms": N}` slows the stream, `{"long_chat": N}` adds a chat
+//!     of N long answers (several windows of turns);
 //!   - the Library and reader (reader.rs): a small EPUB and PDF in
 //!     /Documents/Books, the shelf with the book half read and on a
 //!     shelf, opening, chapters as clean HTML, places, shelves;
@@ -251,6 +252,10 @@ fn handle(shared: &Mutex<State>, mut req: Request) {
                 state.tasks.add_stream(tx.clone());
             }
             state.bell.add_stream(tx.clone());
+            state.file_streams.push(tx.clone());
+            // Counted as calls are: a test can tell how many streams a
+            // device opened.
+            *state.asked.entry("GET /api/v1/events".into()).or_default() += 1;
             state.notes.add_stream(&bearer, tx);
             drop(state);
             if std::env::var_os("HEARTH_STANDIN_TRACE").is_some() {
@@ -307,8 +312,11 @@ fn handle(shared: &Mutex<State>, mut req: Request) {
         no_answer(req);
         return;
     }
-    drop(state);
     let status = answer.status_code().0;
+    if method != Method::Get && url.path().starts_with("/api/v1/files") && (200..300).contains(&status) {
+        state.files_changed(&method, url.path());
+    }
+    drop(state);
     let _ = req.respond(answer);
     // HEARTH_STANDIN_TRACE=1: each answer's method, path, status and time
     // (finding which call a test waited on).
@@ -496,6 +504,9 @@ struct State {
     webapp: Option<web::WebApp>,
     /// The web reader's timings its page posted (web.rs).
     web_timings: Vec<Value>,
+    /// Every open event stream, for Files' `files` events (a change in
+    /// the tree, from any session, as Hearth tells everyone who sees it).
+    file_streams: Vec<std::sync::mpsc::Sender<String>>,
 }
 
 /// The app handoff as Hearth has it (internal/auth handoff.go): one-time
@@ -511,6 +522,20 @@ struct Handoffs {
 }
 
 impl State {
+    /// Tells every open stream that files changed, as Hearth's `files`
+    /// event does (its action; the stand-in names no file).
+    fn files_changed(&mut self, m: &Method, path: &str) {
+        let action = match (m, path) {
+            (&Method::Post, "/api/v1/files/folder") => "mkdir",
+            (&Method::Post, "/api/v1/files/move") => "move",
+            (&Method::Post, "/api/v1/files/copy") => "copy",
+            (&Method::Delete, _) => "delete",
+            _ => "write",
+        };
+        let msg = format!("event: files\ndata: {}\n\n", json!({"action": action, "fileId": 0, "name": ""}));
+        self.file_streams.retain(|tx| tx.send(msg.clone()).is_ok());
+    }
+
     fn answer(&mut self, m: &Method, url: &url::Url, headers: &[(String, String)], raw: Vec<u8>) -> Answer {
         let text = String::from_utf8_lossy(&raw).to_string();
         if *m == Method::Post && url.path() == "/standin/dav/lose" {
@@ -611,6 +636,9 @@ impl State {
             }
             if let Some(n) = v["unavailable"].as_u64() {
                 self.copilot.unavailable = n;
+            }
+            if let Some(n) = v["long_chat"].as_u64() {
+                self.copilot.add_long_chat(n as usize);
             }
             return json_answer(204, &Value::Null);
         }
